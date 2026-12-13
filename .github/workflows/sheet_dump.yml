@@ -1,0 +1,34 @@
+name: sheet_dump
+
+# Read-only export of the whole Kalshi sheet to the `data` branch, for analysis.
+on:
+  push:
+    branches: [claude/wonderful-carson-sjjqcy]
+    paths: [sheet_dump.py, .github/workflows/sheet_dump.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # only to commit the export to the `data` branch
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests google-auth
+      - name: Export
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python sheet_dump.py kalshi_sheet
+      - name: Commit to data branch
+        run: |
+          git config --global user.name "books-bot"
+          git config --global user.email "books-bot@users.noreply.github.com"
+          git clone --depth 1 --branch data "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" store
+          mkdir -p store/kalshi_sheet && cp kalshi_sheet/*.csv.gz store/kalshi_sheet/
+          cd store && git add -A && git commit -qm "kalshi sheet dump $(date -u +%FT%H:%M)" && \
+            for i in 1 2 3; do (git pull -q --rebase origin data || true) && git push -q origin HEAD:data && break; sleep 5; done
