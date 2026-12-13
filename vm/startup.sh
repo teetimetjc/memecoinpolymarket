@@ -1,7 +1,7 @@
 #!/bin/bash
-# Google Cloud VM startup script for the Kalshi paper maker test (specs/maker_paper.md).
-# Runs as root on every boot: installs/updates the code and (re)starts the bot as a service.
-# The bot reads only Kalshi's public API and writes only to the sheet; it places no orders.
+# Google Cloud VM startup script. Runs as root on every boot: installs/updates the code and
+# (re)starts the services. Nothing here holds a secret; the Kalshi key lives only in
+# /home/bot/kalshi.key and /home/bot/lip.env, which you create once (vm/SETUP.md).
 set -euo pipefail
 REPO=https://github.com/teetimetjc/memecoinpolymarket
 BRANCH=claude/wonderful-carson-sjjqcy
@@ -15,25 +15,65 @@ else
   sudo -u bot git clone -q --branch "$BRANCH" "$REPO" /home/bot/app
 fi
 [ -x /home/bot/venv/bin/python ] || sudo -u bot python3 -m venv /home/bot/venv
-sudo -u bot /home/bot/venv/bin/pip install -q requests google-auth
-sudo -u bot mkdir -p /home/bot/data
+sudo -u bot /home/bot/venv/bin/pip install -q requests google-auth cryptography
+sudo -u bot mkdir -p /home/bot/data /home/bot/scans
 
+# 1. paper test of resting bids on 15-minute markets (no orders)
 cat > /etc/systemd/system/paper-maker.service <<'UNIT'
 [Unit]
 Description=Kalshi paper maker test (no real orders)
 After=network-online.target
 Wants=network-online.target
-
 [Service]
 User=bot
 WorkingDirectory=/home/bot/data
 ExecStart=/home/bot/venv/bin/python -u /home/bot/app/paper_maker.py
 Restart=always
 RestartSec=30
-
 [Install]
 WantedBy=multi-user.target
 UNIT
+
+# 2. rewards scanner every 30 minutes (read-only), logs to the sheet and /home/bot/scans
+cat > /etc/systemd/system/rewards-scan.service <<'UNIT'
+[Unit]
+Description=Kalshi rewards scan (read-only)
+[Service]
+Type=oneshot
+User=bot
+WorkingDirectory=/home/bot/data
+ExecStart=/home/bot/venv/bin/python -u /home/bot/app/rewards_scan.py --budget 40 --sheet --log-dir /home/bot/scans --out /home/bot/data/rewards_scan.csv
+UNIT
+cat > /etc/systemd/system/rewards-scan.timer <<'UNIT'
+[Unit]
+Description=Run the rewards scan every 30 minutes
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+[Install]
+WantedBy=timers.target
+UNIT
+
+# 3. rewards market maker. Runs only once /home/bot/lip.env exists. DRY unless LIP_ARGS has --live.
+cat > /etc/systemd/system/lip-maker.service <<'UNIT'
+[Unit]
+Description=Kalshi rewards market maker
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/home/bot/lip.env
+[Service]
+User=bot
+WorkingDirectory=/home/bot/data
+EnvironmentFile=/home/bot/lip.env
+ExecStart=/home/bot/venv/bin/python -u /home/bot/app/lip_maker.py $LIP_ARGS
+Restart=always
+RestartSec=60
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 systemctl daemon-reload
-systemctl enable paper-maker >/dev/null
+systemctl enable paper-maker rewards-scan.timer lip-maker >/dev/null 2>&1
 systemctl restart paper-maker
+systemctl start rewards-scan.timer
+systemctl restart lip-maker || true

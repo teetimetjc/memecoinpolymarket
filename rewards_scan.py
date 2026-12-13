@@ -283,11 +283,15 @@ def main():
             print(" | ".join(str(r[c]) for c in cols), "|", r["title"][:55], r["sub"][:25])
 
     if a.sheet:
-        from google.oauth2 import service_account
         from google.auth.transport.requests import Request
-        creds = service_account.Credentials.from_service_account_info(
-            json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]),
-            scopes=["https://www.googleapis.com/auth/spreadsheets"])
+        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        if os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
+            from google.oauth2 import service_account
+            creds = service_account.Credentials.from_service_account_info(
+                json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]), scopes=scopes)
+        else:  # on the VM: the VM's own service account
+            import google.auth
+            creds, _ = google.auth.default(scopes=scopes)
         creds.refresh(Request())
         h = {"Authorization": f"Bearer {creds.token}"}
         api = f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET}"
