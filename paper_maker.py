@@ -268,6 +268,7 @@ def summary(rows):
 # ---------------------------------------------------------------- main loop
 
 def main():
+    global TAB, HEALTH_TAB
     ap = argparse.ArgumentParser()
     ap.add_argument("--series", default=",".join(SERIES))
     ap.add_argument("--minutes", type=float, default=0, help="stop after this long (0 = forever)")
@@ -277,7 +278,6 @@ def main():
     ap.add_argument("--poll", type=float, default=20)
     ap.add_argument("--tab", default=TAB, help="sheet tab for results (tests use a separate one)")
     a = ap.parse_args()
-    global TAB, HEALTH_TAB
     if a.tab != TAB:
         TAB, HEALTH_TAB = a.tab, a.tab + " Health"
     series = [s for s in a.series.split(",") if s]
