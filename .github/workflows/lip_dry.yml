@@ -1,0 +1,25 @@
+name: lip_dry
+
+# Manual DRY run of lip_maker.py (public data only, no key, no orders). A few minutes.
+on:
+  workflow_dispatch:
+    inputs:
+      markets:
+        default: "KXGTAONLINE-GTA6ONLINE-28"
+  push:
+    branches: [claude/wonderful-carson-sjjqcy]
+    paths: [lip_maker.py, .github/workflows/lip_dry.yml]
+
+jobs:
+  dry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests google-auth cryptography
+      - env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python lip_maker.py --markets "${{ inputs.markets || 'KXGTAONLINE-GTA6ONLINE-28' }}" --contracts 35 --minutes 3 --poll 10

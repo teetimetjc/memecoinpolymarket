@@ -1,0 +1,462 @@
+"""Kalshi liquidity-rewards market maker for a SMALL account.
+
+Keeps one resting buy-YES and one resting buy-NO order in each chosen market, priced at the
+reward program's Reference Price (full credit under Kalshi's Liquidity Incentive rules, usually
+a tick or two behind the front of the queue). Earns rewards for resting; if both sides fill the
+pair pays $1 for less than $1.
+
+SAFETY
+- Default mode is DRY: reads public data and logs what it WOULD do. Live needs --live, an API key
+  on disk, AND the sheet's "LIP Control" tab set to RUNNING (it starts HALTED).
+- Hard caps: contracts per side, total dollars committed, loss per market (one-sided fills),
+  loss per day. Any breach: cancel everything in that market (or all) and stop it for the day.
+- Volatility pause: if the YES midpoint moves 5c+ within 5 minutes, cancel and wait 15 minutes.
+- post_only orders: never takes liquidity when placing; only a stop-loss exit takes.
+- Kill switch: set "LIP Control"!B1 to HALTED and every order is canceled within ~30 s.
+
+    python lip_maker.py --markets KXGTAONLINE-GTA6ONLINE-28 --contracts 35            # dry run
+    KALSHI_KEY_ID=... KALSHI_KEY_FILE=/home/bot/kalshi.key python lip_maker.py --live ...
+"""
+import argparse
+import base64
+import json
+import os
+import signal
+import time
+import uuid
+from datetime import datetime, timezone
+
+import requests
+
+HOST = "https://api.elections.kalshi.com"
+API = "/trade-api/v2"
+SHEET = "1PjtaTxSW1AKZ4rAUeIoHSfrV8Imh6WV_XM9uErXunQc"
+CONTROL, LOGTAB, HEALTH = "LIP Control", "LIP Log", "LIP Health"
+
+
+def now():
+    return time.time()
+
+
+def iso(t=None):
+    return datetime.fromtimestamp(t or now(), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def f(x, d=None):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return d
+
+
+def money(p):
+    return f"{p:.4f}"
+
+
+# ---------------------------------------------------------------- Kalshi client
+
+class Kalshi:
+    def __init__(self, live):
+        self.s = requests.Session()
+        self.live = live
+        self.key = None
+        if live:
+            from cryptography.hazmat.primitives import serialization
+            self.key_id = os.environ["KALSHI_KEY_ID"]
+            with open(os.environ["KALSHI_KEY_FILE"], "rb") as fh:
+                self.key = serialization.load_pem_private_key(fh.read(), password=None)
+
+    def _sign(self, method, path):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        ts = str(int(now() * 1000))
+        msg = f"{ts}{method}{path.split('?')[0]}".encode()
+        if isinstance(self.key, Ed25519PrivateKey):
+            sig = self.key.sign(msg)
+        else:
+            sig = self.key.sign(msg, padding.PSS(mgf=padding.MGF1(hashes.SHA256()),
+                                                 salt_length=padding.PSS.DIGEST_LENGTH), hashes.SHA256())
+        return {"KALSHI-ACCESS-KEY": self.key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
+                "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode()}
+
+    def req(self, method, path, params=None, body=None, auth=False, tries=4):
+        url = HOST + API + path
+        delay = 1.0
+        for i in range(tries):
+            h = self._sign(method, API + path) if auth else {}
+            try:
+                r = self.s.request(method, url, params=params, json=body, headers=h, timeout=20)
+            except requests.RequestException as e:
+                err = repr(e)[:200]
+            else:
+                if r.status_code in (200, 201, 204):
+                    return r.json() if r.content else {}
+                err = f"HTTP {r.status_code}: {r.text[:300]}"
+                if r.status_code not in (429, 500, 502, 503, 504):
+                    raise RuntimeError(f"{method} {path}: {err}")
+            if i == tries - 1:
+                raise RuntimeError(f"{method} {path}: {err}")
+            time.sleep(delay)
+            delay *= 2
+
+    # public
+    def market(self, t):
+        return self.req("GET", f"/markets/{t}")["market"]
+
+    def book(self, t):
+        ob = self.req("GET", f"/markets/{t}/orderbook").get("orderbook_fp") or {}
+        side = lambda k: [(f(p, 0), f(q, 0)) for p, q in ob.get(k) or []]
+        return side("yes_dollars"), side("no_dollars")
+
+    def program(self, t, series):
+        d = self.req("GET", "/incentive_programs", {"status": "active", "type": "liquidity",
+                                                    "series_ticker": series, "limit": 10000})
+        best = None
+        for x in d.get("incentive_programs", []):
+            if x.get("market_ticker") == t and (best is None or (x.get("period_reward") or 0) > (best.get("period_reward") or 0)):
+                best = x
+        return best
+
+    # private
+    def resting(self, t):
+        d = self.req("GET", "/portfolio/orders", {"ticker": t, "status": "resting", "limit": 200}, auth=True)
+        return d.get("orders", [])
+
+    def position(self, t):
+        d = self.req("GET", "/portfolio/positions", {"ticker": t, "count_filter": "position"}, auth=True)
+        for p in d.get("market_positions", []):
+            if p.get("ticker") == t:
+                return f(p.get("position_fp"), 0), f(p.get("market_exposure_dollars"), 0), f(p.get("realized_pnl_dollars"), 0), f(p.get("fees_paid_dollars"), 0)
+        return 0.0, 0.0, 0.0, 0.0
+
+    def create(self, t, side, price, count, post_only=True, tif="good_till_canceled", reduce_only=False):
+        body = {"ticker": t, "side": side, "price": money(price), "count": f"{count:.2f}",
+                "time_in_force": tif, "self_trade_prevention_type": "maker",
+                "client_order_id": f"lip-{uuid.uuid4().hex[:20]}", "cancel_order_on_pause": True}
+        if post_only:
+            body["post_only"] = True
+        if reduce_only:
+            body["reduce_only"] = True
+        return self.req("POST", "/portfolio/events/orders", body=body, auth=True, tries=1)
+
+    def amend(self, o, t, price, total_count):
+        body = {"ticker": t, "side": o["book_side"], "price": money(price), "count": f"{total_count:.2f}"}
+        return self.req("POST", f"/portfolio/events/orders/{o['order_id']}/amend", body=body, auth=True, tries=1)
+
+    def cancel(self, o, t):
+        return self.req("DELETE", f"/portfolio/events/orders/{o['order_id']}", {"market_ticker": t}, auth=True)
+
+
+# ---------------------------------------------------------------- reward math (Kalshi's published rules)
+
+def reference(levels, target, mine=()):
+    """Walk down bids (excluding our own size); Reference = first level where cumulative >= target/5.
+    Returns (ref_price, reached_target, best_bid)."""
+    own = {}
+    for p, q in mine:
+        own[round(p, 4)] = own.get(round(p, 4), 0) + q
+    lv = sorted(((p, q - own.get(round(p, 4), 0)) for p, q in levels), reverse=True)
+    lv = [(p, q) for p, q in lv if q > 0]
+    if not lv:
+        return None, False, None
+    cum, ref = 0.0, None
+    for p, q in lv:
+        cum += q
+        if ref is None and cum >= target / 5:
+            ref = p
+    return ref, cum >= target, lv[0][0]
+
+
+# ---------------------------------------------------------------- sheet
+
+class Sheet:
+    def __init__(self):
+        self.ok = False
+        try:
+            import google.auth
+            from google.auth.transport.requests import Request
+            scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+            raw = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+            if raw:
+                from google.oauth2 import service_account
+                self.creds = service_account.Credentials.from_service_account_info(json.loads(raw), scopes=scopes)
+            else:
+                self.creds, _ = google.auth.default(scopes=scopes)
+            self.Request = Request
+            have = {s["properties"]["title"] for s in self._api("GET", "", params={"fields": "sheets.properties.title"})["sheets"]}
+            for tab in (CONTROL, LOGTAB, HEALTH):
+                if tab not in have:
+                    self._api("POST", ":batchUpdate", json={"requests": [{"addSheet": {"properties": {"title": tab}}}]})
+                    if tab == CONTROL:
+                        self.put(CONTROL, [["State", "HALTED", "Type RUNNING to let the LIVE bot trade; HALTED cancels all orders within ~30s"],
+                                           ["Note", "", "Dry runs ignore this cell"]])
+                    if tab == LOGTAB:
+                        self.append(LOGTAB, [["utc", "mode", "market", "event", "detail"]])
+            self.ok = True
+        except Exception as e:
+            print(iso(), "sheet disabled:", repr(e)[:300], flush=True)
+
+    def _api(self, method, path, **kw):
+        if not self.creds.valid:
+            self.creds.refresh(self.Request())
+        r = requests.request(method, f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET}{path}",
+                             headers={"Authorization": f"Bearer {self.creds.token}"}, timeout=60, **kw)
+        r.raise_for_status()
+        return r.json()
+
+    def append(self, tab, rows):
+        rng = requests.utils.quote(f"'{tab}'!A1", safe="")
+        self._api("POST", f"/values/{rng}:append", params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"}, json={"values": rows})
+
+    def put(self, tab, rows):
+        rng = requests.utils.quote(f"'{tab}'!A1", safe="")
+        self._api("PUT", f"/values/{rng}", params={"valueInputOption": "RAW"}, json={"values": rows})
+
+    def state(self):
+        rng = requests.utils.quote(f"'{CONTROL}'!B1", safe="")
+        v = self._api("GET", f"/values/{rng}").get("values", [[""]])
+        return str(v[0][0]).strip().upper() if v and v[0] else ""
+
+
+# ---------------------------------------------------------------- the bot
+
+class Bot:
+    def __init__(self, a):
+        self.a = a
+        self.k = Kalshi(a.live)
+        self.sheet = Sheet() if not a.no_sheet else None
+        self.mode = "LIVE" if a.live else "DRY"
+        self.mids = {t: [] for t in a.markets}          # (ts, mid) history for the volatility guard
+        self.paused_until = {t: 0.0 for t in a.markets}
+        self.stopped = {}                                # market -> reason (until next UTC day)
+        self.day = datetime.now(timezone.utc).date()
+        self.day_start_pnl = {}
+        self.meta = {}
+        self.last_program = 0.0
+        self.status = {}
+
+    def log(self, market, event, detail=""):
+        key = (market, event, str(detail))
+        seen = self.__dict__.setdefault("_seen", {})
+        if now() - seen.get(key, 0) < 600:   # don't repeat the same line within 10 minutes
+            return
+        seen[key] = now()
+        print(iso(), self.mode, market, event, detail, flush=True)
+        if self.sheet and self.sheet.ok:
+            try:
+                self.sheet.append(LOGTAB, [[iso(), self.mode, market, event, str(detail)[:400]]])
+            except Exception as e:
+                print(iso(), "sheet log failed", repr(e)[:150], flush=True)
+
+    def refresh_meta(self):
+        for t in self.a.markets:
+            try:
+                m = self.k.market(t)
+                series = m.get("series_ticker") or t.split("-")[0]
+                prog = self.k.program(t, series)
+                steps = [f(r.get("step")) for r in m.get("price_ranges") or [] if f(r.get("step"))]
+                self.meta[t] = {"status": m.get("status"), "tick": min(steps) if steps else 0.01,
+                                "target": f((prog or {}).get("target_size_fp")),
+                                "reward_day": ((prog or {}).get("period_reward") or 0) / 10000 /
+                                max((datetime.fromisoformat(prog["end_date"].replace("Z", "+00:00")).timestamp() -
+                                     datetime.fromisoformat(prog["start_date"].replace("Z", "+00:00")).timestamp()) / 86400, 1 / 24) if prog else 0,
+                                "program_end": (prog or {}).get("end_date", "")}
+            except Exception as e:
+                self.log(t, "meta-error", repr(e)[:200])
+        self.last_program = now()
+
+    def cancel_all(self, t, why):
+        if not self.a.live:
+            self.log(t, "would-cancel-all", why)
+            return
+        try:
+            for o in self.k.resting(t):
+                self.k.cancel(o, t)
+            self.log(t, "canceled-all", why)
+        except Exception as e:
+            self.log(t, "cancel-error", repr(e)[:200])
+
+    def step(self, t, allowed):
+        m = self.meta.get(t) or {}
+        st = self.status.setdefault(t, {})
+        if t in self.stopped:
+            st.update(state=f"stopped: {self.stopped[t]}")
+            return
+        if not allowed:
+            self.cancel_all(t, "control cell is not RUNNING")
+            st.update(state="halted by control cell")
+            return
+        if m.get("status") not in ("active", "open") or not m.get("target"):
+            self.cancel_all(t, f"market status {m.get('status')} / no active reward program")
+            st.update(state="no program or market closed")
+            return
+        yes, no = self.k.book(t)
+        orders = self.k.resting(t) if self.a.live else []
+        my_yes = [(f(o["yes_price_dollars"]), f(o["remaining_count_fp"], 0)) for o in orders if o["book_side"] == "bid"]
+        my_no = [(round(1 - f(o["yes_price_dollars"]), 4), f(o["remaining_count_fp"], 0)) for o in orders if o["book_side"] == "ask"]
+        ref_y, ok_y, best_y = reference(yes, m["target"], my_yes)
+        ref_n, ok_n, best_n = reference(no, m["target"], my_no)
+        if best_y is None or best_n is None or ref_y is None or ref_n is None:
+            self.cancel_all(t, "book too thin")
+            st.update(state="book too thin")
+            return
+        mid = (best_y + (1 - best_n)) / 2
+        h = self.mids[t]
+        h.append((now(), mid))
+        while h and now() - h[0][0] > self.a.vol_window * 60:
+            h.pop(0)
+        swing = max(x for _, x in h) - min(x for _, x in h)
+        if swing >= self.a.vol_move:
+            self.paused_until[t] = now() + self.a.vol_pause * 60
+            self.mids[t] = []
+            self.cancel_all(t, f"price swung {swing:.3f} in {self.a.vol_window} min; pausing {self.a.vol_pause} min")
+        if now() < self.paused_until[t]:
+            st.update(state=f"volatility pause until {iso(self.paused_until[t])}")
+            return
+
+        # inventory and loss checks
+        pos, exposure, realized, fees = self.k.position(t) if self.a.live else (0.0, 0.0, 0.0, 0.0)
+        unreal = 0.0
+        if pos > 0:      # long YES; exit value = best YES bid
+            unreal = pos * best_y - exposure
+        elif pos < 0:    # long NO; exit value = best NO bid
+            unreal = -pos * best_n - exposure
+        pnl = realized - fees + unreal
+        self.day_start_pnl.setdefault(t, pnl)
+        day_pnl = pnl - self.day_start_pnl[t]
+        st.update(position=pos, exposure=round(exposure, 2), unrealized=round(unreal, 2), realized=round(realized, 2),
+                  day_pnl=round(day_pnl, 2), ref_yes=ref_y, ref_no=ref_n, best_yes=best_y, best_no=best_n,
+                  target_met_without_us=int(ok_y and ok_n), reward_day=round(m.get("reward_day", 0), 2))
+        if unreal <= -self.a.max_unpaired_loss or day_pnl <= -self.a.max_day_loss:
+            why = f"loss limit: unrealized {unreal:.2f}, today {day_pnl:.2f}"
+            self.cancel_all(t, why)
+            if self.a.live and pos != 0:
+                try:  # exit the one-sided position at the current best price (takes liquidity)
+                    if pos > 0:
+                        r = self.k.create(t, "ask", best_y, abs(pos), post_only=False, tif="immediate_or_cancel", reduce_only=True)
+                    else:
+                        r = self.k.create(t, "bid", round(1 - best_n, 4), abs(pos), post_only=False, tif="immediate_or_cancel", reduce_only=True)
+                    self.log(t, "exit", f"sold {r.get('fill_count')} of {abs(pos)}")
+                except Exception as e:
+                    self.log(t, "exit-error", repr(e)[:200])
+            self.stopped[t] = why
+            st.update(state=f"stopped: {why}")
+            return
+
+        # desired orders: N per side, minus what we already hold on that side; capped by dollars
+        n = self.a.contracts
+        want_y = max(0.0, n - max(pos, 0))
+        want_n = max(0.0, n - max(-pos, 0))
+        tick = m["tick"]
+        p_y = min(ref_y, round(1 - best_n - tick, 4))   # never at/through the YES ask
+        p_n = min(ref_n, round(1 - best_y - tick, 4))   # never at/through the NO ask
+        committed = want_y * p_y + want_n * p_n + exposure
+        if committed > self.a.max_dollars:
+            scale = max(0.0, (self.a.max_dollars - exposure) / max(want_y * p_y + want_n * p_n, 1e-9))
+            want_y, want_n = float(int(want_y * scale)), float(int(want_n * scale))
+        st.update(state="quoting", want_yes=f"{want_y:.0f} @ {p_y:.2f}", want_no=f"{want_n:.0f} @ {p_n:.2f}")
+        self.sync(t, "bid", p_y, want_y, [o for o in orders if o["book_side"] == "bid"])
+        self.sync(t, "ask", round(1 - p_n, 4), want_n, [o for o in orders if o["book_side"] == "ask"])
+
+    def sync(self, t, side, yes_price, want, mine):
+        """Make our resting orders on one side equal to `want` contracts at `yes_price`."""
+        label = "YES" if side == "bid" else "NO"
+        show = yes_price if side == "bid" else 1 - yes_price
+        if not self.a.live:
+            key = (t, side)
+            last = getattr(self, "_dry", {}).get(key)
+            if last != (round(yes_price, 4), want):
+                self.__dict__.setdefault("_dry", {})[key] = (round(yes_price, 4), want)
+                self.log(t, "would-quote", f"buy {label} {want:.0f} @ {show:.2f}")
+            return
+        try:
+            for extra in mine[1:]:
+                self.k.cancel(extra, t)
+            o = mine[0] if mine else None
+            if want < 1:
+                if o:
+                    self.k.cancel(o, t)
+                    self.log(t, "cancel", f"{label} (nothing wanted)")
+                return
+            if o is None:
+                r = self.k.create(t, side, yes_price, want)
+                self.log(t, "place", f"buy {label} {want:.0f} @ {show:.2f} -> resting {r.get('remaining_count')}")
+                return
+            cur_p, rem, filled = f(o["yes_price_dollars"]), f(o["remaining_count_fp"], 0), f(o["fill_count_fp"], 0)
+            if abs(cur_p - yes_price) > 1e-6 or abs(rem - want) >= 1:
+                self.k.amend(o, t, yes_price, filled + want)
+                self.log(t, "amend", f"{label} {rem:.0f}@{(cur_p if side == 'bid' else 1 - cur_p):.2f} -> {want:.0f}@{show:.2f}")
+        except Exception as e:
+            self.log(t, "order-error", f"{label}: {repr(e)[:250]}")
+
+    def heartbeat(self, state):
+        rows = [["Updated UTC", iso(), "mode", self.mode, "control", state]]
+        keys = ["state", "position", "exposure", "unrealized", "realized", "day_pnl", "want_yes", "want_no",
+                "ref_yes", "ref_no", "best_yes", "best_no", "target_met_without_us", "reward_day"]
+        rows.append(["market"] + keys)
+        for t in self.a.markets:
+            s = self.status.get(t, {})
+            rows.append([t] + [s.get(k, "") for k in keys])
+        print(iso(), "heartbeat", json.dumps(rows[2:]), flush=True)
+        if self.sheet and self.sheet.ok:
+            try:
+                self.sheet.put(HEALTH, rows)
+            except Exception as e:
+                print(iso(), "heartbeat sheet failed", repr(e)[:150], flush=True)
+
+    def run(self):
+        stop = {"now": False}
+        signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
+        self.log("*", "start", f"markets={self.a.markets} contracts={self.a.contracts} max_dollars={self.a.max_dollars} "
+                               f"max_unpaired_loss={self.a.max_unpaired_loss} max_day_loss={self.a.max_day_loss}")
+        t_end = now() + self.a.minutes * 60 if self.a.minutes else None
+        last_beat = last_ctrl = 0.0
+        state = "RUNNING" if not self.a.live else "HALTED"
+        while not stop["now"] and (t_end is None or now() < t_end):
+            if datetime.now(timezone.utc).date() != self.day:   # new day: reset daily stops and baselines
+                self.day, self.stopped, self.day_start_pnl = datetime.now(timezone.utc).date(), {}, {}
+            if now() - self.last_program > 3600:
+                self.refresh_meta()
+            if self.a.live and now() - last_ctrl > 25:
+                last_ctrl = now()
+                try:
+                    state = self.sheet.state() if self.sheet and self.sheet.ok else "HALTED"
+                except Exception as e:
+                    print(iso(), "control read failed; treating as HALTED", repr(e)[:150], flush=True)
+                    state = "HALTED"
+            for t in self.a.markets:
+                try:
+                    self.step(t, state == "RUNNING")
+                except Exception as e:
+                    self.log(t, "step-error", repr(e)[:250])
+            if now() - last_beat > 300:
+                last_beat = now()
+                self.heartbeat(state)
+            time.sleep(self.a.poll)
+        for t in self.a.markets:
+            self.cancel_all(t, "bot stopping")
+        self.heartbeat("STOPPED")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--markets", required=True, help="comma-separated market tickers")
+    ap.add_argument("--contracts", type=float, default=35, help="contracts per side")
+    ap.add_argument("--max-dollars", type=float, default=40, help="cap on money committed (orders + positions)")
+    ap.add_argument("--max-unpaired-loss", type=float, default=5, help="$ loss on a one-sided position that stops a market")
+    ap.add_argument("--max-day-loss", type=float, default=10, help="$ loss per market per UTC day that stops it")
+    ap.add_argument("--vol-move", type=float, default=0.05)
+    ap.add_argument("--vol-window", type=float, default=5, help="minutes")
+    ap.add_argument("--vol-pause", type=float, default=15, help="minutes")
+    ap.add_argument("--poll", type=float, default=10)
+    ap.add_argument("--minutes", type=float, default=0)
+    ap.add_argument("--live", action="store_true")
+    ap.add_argument("--no-sheet", action="store_true")
+    a = ap.parse_args()
+    a.markets = [m.strip() for m in a.markets.split(",") if m.strip()]
+    Bot(a).run()
+
+
+if __name__ == "__main__":
+    main()
