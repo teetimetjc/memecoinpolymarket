@@ -136,9 +136,11 @@ def place(m, t):
     yb, ybq = b["yes"]
     nb, nbq = b["no"]
     if yb is None or nb is None:
+        log(f"skip {m['ticker']}: one side of the book is empty")
         return None
     ya = round(1 - nb, 4)
     if ya <= yb:
+        log(f"skip {m['ticker']}: crossed or locked book")
         return None
     mid = (yb + ya) / 2
     if mid >= 0.5:
@@ -146,6 +148,7 @@ def place(m, t):
     else:
         side, fav_mid, bid, ask, q = "no", 1 - mid, nb, round(1 - yb, 4), nbq
     if not (BAND_LO <= fav_mid < BAND_HI):
+        log(f"skip {m['ticker']}: favourite mid {fav_mid:.3f} outside band")
         return None
     close = parse_ts(m["close_time"])
     return {"spec": SPEC, "ticker": m["ticker"], "series": m.get("series_ticker") or m["ticker"].split("-")[0],

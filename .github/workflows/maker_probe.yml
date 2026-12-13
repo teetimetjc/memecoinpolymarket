@@ -9,7 +9,7 @@ on:
       series:
         default: "KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M,KXDOGE15M"
       minutes:
-        default: "25"
+        default: "40"
   push:
     branches: [claude/wonderful-carson-sjjqcy]
     paths: [paper_maker.py, .github/workflows/maker_probe.yml]
@@ -17,7 +17,7 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,6 +29,6 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
         run: |
           python paper_maker.py --series "${{ inputs.series || 'KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M,KXDOGE15M' }}" \
-            --minutes "${{ inputs.minutes || '25' }}" --tab "Maker Paper TEST" --poll 15
+            --minutes "${{ inputs.minutes || '40' }}" --tab "Maker Paper TEST" --poll 15
       - if: always()
         run: cat maker_paper.csv 2>/dev/null || echo "no resolved rows"
