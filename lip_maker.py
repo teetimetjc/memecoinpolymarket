@@ -130,6 +130,16 @@ class Kalshi:
                 return f(p.get("position_fp"), 0), f(p.get("market_exposure_dollars"), 0), f(p.get("realized_pnl_dollars"), 0), f(p.get("fees_paid_dollars"), 0)
         return 0.0, 0.0, 0.0, 0.0
 
+    def account_value(self):
+        b = self.req("GET", "/portfolio/balance", auth=True)
+        cash = f(b.get("balance_dollars"))
+        if cash is None:
+            cash = (b.get("balance") or 0) / 100
+        pv = f(b.get("portfolio_value_dollars"))
+        if pv is None:
+            pv = (b.get("portfolio_value") or 0) / 100
+        return cash, pv
+
     def create(self, t, side, price, count, post_only=True, tif="good_till_canceled", reduce_only=False):
         body = {"ticker": t, "side": side, "price": money(price), "count": f"{count:.2f}",
                 "time_in_force": tif, "self_trade_prevention_type": "maker",
@@ -391,7 +401,10 @@ class Bot:
             self.log(t, "order-error", f"{label}: {repr(e)[:250]}")
 
     def heartbeat(self, state):
-        rows = [["Updated UTC", iso(), "mode", self.mode, "control", state]]
+        acct = getattr(self, "account", None)
+        rows = [["Updated UTC", iso(), "mode", self.mode, "control", state,
+                 "cash $", round(acct[0], 2) if acct else "", "positions $", round(acct[1], 2) if acct else "",
+                 "floor $", self.a.account_floor]]
         keys = ["state", "position", "exposure", "unrealized", "realized", "day_pnl", "want_yes", "want_no",
                 "ref_yes", "ref_no", "best_yes", "best_no", "target_met_without_us", "reward_day"]
         rows.append(["market"] + keys)
@@ -425,6 +438,22 @@ class Bot:
                 except Exception as e:
                     print(iso(), "control read failed; treating as HALTED", repr(e)[:150], flush=True)
                     state = "HALTED"
+            if self.a.live and now() - getattr(self, "_last_floor", 0) > 60:
+                self._last_floor = now()
+                try:
+                    cash, pv = self.k.account_value()
+                    self.account = (cash, pv)
+                    if cash + pv < self.a.account_floor:
+                        open(self.a.floor_file, "w").write(f"{iso()} account ${cash + pv:.2f} < floor ${self.a.account_floor:.2f}\n")
+                except Exception as e:
+                    print(iso(), "balance check failed", repr(e)[:150], flush=True)
+            if self.a.live and os.path.exists(self.a.floor_file):
+                if not getattr(self, "_floor_done", False):
+                    self._floor_done = True
+                    for t in self.a.markets:
+                        self.cancel_all(t, "ACCOUNT FLOOR HIT: " + open(self.a.floor_file).read().strip())
+                    self.log("*", "FLOOR-STOP", "trading disabled until the floor file is deleted: " + self.a.floor_file)
+                state = "FLOOR HIT"
             for t in self.a.markets:
                 try:
                     self.step(t, state == "RUNNING")
@@ -451,6 +480,9 @@ def main():
     ap.add_argument("--vol-pause", type=float, default=15, help="minutes")
     ap.add_argument("--poll", type=float, default=10)
     ap.add_argument("--minutes", type=float, default=0)
+    ap.add_argument("--account-floor", type=float, default=55,
+                    help="if cash + positions falls below this, cancel everything and stop for good")
+    ap.add_argument("--floor-file", default="FLOOR_HIT")
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--no-sheet", action="store_true")
     a = ap.parse_args()
