@@ -1,0 +1,33 @@
+name: rewards_scan
+
+# Manual, read-only: ranks Kalshi liquidity-incentive markets for a small account and writes
+# the "Rewards Scan" tab of the Kalshi sheet. Public Kalshi endpoints only. A few minutes.
+on:
+  workflow_dispatch:
+    inputs:
+      budget:
+        default: "70"
+  push:
+    branches: [claude/wonderful-carson-sjjqcy]
+    paths: [rewards_scan.py, .github/workflows/rewards_scan.yml]
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests google-auth
+      - name: Scan
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python rewards_scan.py --budget "${{ inputs.budget || '70' }}" --sheet
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rewards-scan
+          path: rewards_scan.csv
+          if-no-files-found: warn
