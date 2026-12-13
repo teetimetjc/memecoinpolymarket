@@ -1,0 +1,34 @@
+name: maker_probe
+
+# Manual ~25-minute plumbing test of paper_maker.py against the live public Kalshi API.
+# Crypto series trade 24/7, so they exercise placement, fill judging and settlement any time.
+# Writes only to the "Maker Paper TEST" tabs. Places no orders.
+on:
+  workflow_dispatch:
+    inputs:
+      series:
+        default: "KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M,KXDOGE15M"
+      minutes:
+        default: "25"
+  push:
+    branches: [claude/wonderful-carson-sjjqcy]
+    paths: [paper_maker.py, .github/workflows/maker_probe.yml]
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests google-auth
+      - name: Run
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          python paper_maker.py --series "${{ inputs.series || 'KXBTC15M,KXETH15M,KXSOL15M,KXXRP15M,KXDOGE15M' }}" \
+            --minutes "${{ inputs.minutes || '25' }}" --tab "Maker Paper TEST" --poll 15
+      - if: always()
+        run: cat maker_paper.csv 2>/dev/null || echo "no resolved rows"
