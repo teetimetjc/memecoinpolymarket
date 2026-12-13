@@ -29,6 +29,7 @@ import requests
 HOST = "https://api.elections.kalshi.com/trade-api/v2"
 SHEET = "1PjtaTxSW1AKZ4rAUeIoHSfrV8Imh6WV_XM9uErXunQc"  # "Meme Coin - Kalshi"
 TAB = "Rewards Scan"
+LOG_TAB = "Rewards Log"
 S = requests.Session()
 S.headers["User-Agent"] = "rewards-scan/1"
 
@@ -104,6 +105,40 @@ def books(tickers):
     return out
 
 
+def history(rows, n_top, days=7):
+    """Hourly candles for the top rows: how jumpy has the price been? Adds columns in place."""
+    end = int(time.time())
+    start = end - days * 86400
+
+    def one(r):
+        series = r["series"] or r["ticker"].split("-")[0]
+        d = get(f"/series/{series}/markets/{r['ticker']}/candlesticks",
+                {"start_ts": start, "end_ts": end, "period_interval": 60})
+        mids, vol = [], 0.0
+        for c in (d or {}).get("candlesticks", []):
+            b, a = f(c["yes_bid"].get("close_dollars")), f(c["yes_ask"].get("close_dollars"))
+            if b is not None and a is not None and a > b:
+                mids.append((b + a) / 2)
+            vol += f(c.get("volume_fp"), 0) or 0
+        moves = [abs(y - x) for x, y in zip(mids, mids[1:])]
+        return {"hours_of_history": len(mids),
+                "max_hourly_move": round(max(moves), 3) if moves else "",
+                "hours_moved_5c_plus": sum(m >= 0.05 for m in moves) if moves else "",
+                "range_7d": round(max(mids) - min(mids), 3) if mids else "",
+                "volume_7d": round(vol)}
+
+    top = rows[:n_top]
+    with ThreadPoolExecutor(4) as pool:
+        for r, h in zip(top, pool.map(one, top)):
+            r.update(h)
+            calm = (h["hours_of_history"] >= 24 and h["max_hourly_move"] != "" and h["max_hourly_move"] <= 0.05
+                    and h["hours_moved_5c_plus"] == 0 and h["range_7d"] <= 0.15)
+            r["calm"] = int(calm)
+    for r in rows[n_top:]:
+        r.update({"hours_of_history": "", "max_hourly_move": "", "hours_moved_5c_plus": "",
+                  "range_7d": "", "volume_7d": "", "calm": ""})
+
+
 def tick_of(m):
     steps = [f(r.get("step")) for r in m.get("price_ranges") or [] if f(r.get("step"))]
     return min(steps) if steps else 0.01
@@ -139,6 +174,8 @@ def main():
     ap.add_argument("--budget", type=float, default=70, help="dollars tied up across both sides")
     ap.add_argument("--out", default="rewards_scan.csv")
     ap.add_argument("--sheet", action="store_true")
+    ap.add_argument("--history-top", type=int, default=150, help="read 7-day price history for this many top markets")
+    ap.add_argument("--log-dir", default="", help="also save a timestamped gzip copy of every scan here")
     a = ap.parse_args()
     now = time.time()
 
@@ -214,6 +251,17 @@ def main():
             "days_to_market_close": round((ts(close) - now) / 86400, 1) if close else "",
         })
     rows.sort(key=lambda r: -r["est_usd_per_day_per_100"])
+    history(rows, a.history_top)
+    stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")
+    for r in rows:
+        r["scanned_utc"] = stamp
+    if a.log_dir:
+        import gzip
+        os.makedirs(a.log_dir, exist_ok=True)
+        with gzip.open(os.path.join(a.log_dir, f"scan_{stamp.replace(' ', 'T').replace(':', '')}.csv.gz"), "wt", newline="") as fh:
+            w = csv.DictWriter(fh, list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
     with open(a.out, "w", newline="") as fh:
         w = csv.DictWriter(fh, list(rows[0]))
         w.writeheader()
@@ -223,13 +271,16 @@ def main():
     print(f"\nscored {len(rows)} markets; {len(ok)} have both sides at target right now")
     print(f"total reward/day on offer: ${sum(r['reward_day_usd'] for r in rows):,.0f}; "
           f"in markets currently counting: ${sum(r['reward_day_usd'] for r in ok):,.0f}")
-    cols = ["ticker", "reward_day_usd", "target", "discount", "spread", "yes_qual_size", "no_qual_size",
-            "your_contracts_each_side", "your_capital_usd", "est_usd_per_day", "est_usd_per_day_per_100",
-            "yes_bid_move_since_yesterday", "days_to_market_close"]
-    print("\nTOP 40 by estimated $/day per $100 tied up (one snapshot):")
-    print(" | ".join(cols))
-    for r in rows[:40]:
-        print(" | ".join(str(r[c]) for c in cols), "|", r["title"][:50], r["sub"][:25])
+    cols = ["ticker", "reward_day_usd", "spread", "yes_best_bid", "yes_ref", "no_ref", "yes_qual_size", "no_qual_size",
+            "your_contracts_each_side", "est_usd_per_day", "est_usd_per_day_per_100",
+            "max_hourly_move", "hours_moved_5c_plus", "range_7d", "volume_7d", "days_to_market_close"]
+    for label, sel in (("TOP 40 by estimated $/day per $100 tied up (one snapshot)", rows[:40]),
+                       ("CALM markets only (7-day history: no hourly move over 5c, range <= 15c)",
+                        [r for r in rows if r.get("calm") == 1][:25])):
+        print(f"\n{label}:")
+        print(" | ".join(cols))
+        for r in sel:
+            print(" | ".join(str(r[c]) for c in cols), "|", r["title"][:55], r["sub"][:25])
 
     if a.sheet:
         from google.oauth2 import service_account
@@ -252,6 +303,20 @@ def main():
         requests.put(f"{api}/values/{rng}!A1", params={"valueInputOption": "RAW"}, headers=h, timeout=120,
                      json={"values": values}).raise_for_status()
         print(f"\nsheet tab '{TAB}' updated with top {len(top)}")
+        log_cols = ["scanned_utc", "ticker", "reward_day_usd", "both_sides_reach_target", "spread", "yes_best_bid",
+                    "yes_qual_size", "no_qual_size", "your_share", "est_usd_per_day_per_100",
+                    "max_hourly_move", "range_7d", "calm"]
+        if LOG_TAB not in have:
+            requests.post(api + ":batchUpdate", headers=h, timeout=60,
+                          json={"requests": [{"addSheet": {"properties": {"title": LOG_TAB}}}]}).raise_for_status()
+            first = [log_cols]
+        else:
+            first = []
+        lr = requests.utils.quote(f"'{LOG_TAB}'!A1", safe="")
+        requests.post(f"{api}/values/{lr}:append", params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
+                      headers=h, timeout=120,
+                      json={"values": first + [[r.get(k, "") for k in log_cols] for r in rows[:200]]}).raise_for_status()
+        print(f"appended top 200 to '{LOG_TAB}'")
 
 
 if __name__ == "__main__":
