@@ -65,6 +65,7 @@ ConditionPathExists=/home/bot/lip.env
 User=bot
 WorkingDirectory=/home/bot/data
 EnvironmentFile=/home/bot/lip.env
+EnvironmentFile=-/home/bot/app/vm/lip_settings.env
 ExecStart=/home/bot/venv/bin/python -u /home/bot/app/lip_maker.py $LIP_ARGS
 Restart=always
 RestartSec=60
@@ -72,8 +73,26 @@ RestartSec=60
 WantedBy=multi-user.target
 UNIT
 
+# 4. self-update: every 5 minutes pull the branch; on any change re-run this script
+cat > /etc/systemd/system/lip-update.service <<'UNIT'
+[Unit]
+Description=Pull new code/settings from GitHub and restart the bots if anything changed
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/bot/app/vm/update.sh
+UNIT
+cat > /etc/systemd/system/lip-update.timer <<'UNIT'
+[Unit]
+Description=Check GitHub for bot updates every 5 minutes
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+UNIT
+
 systemctl daemon-reload
-systemctl enable paper-maker rewards-scan.timer lip-maker >/dev/null 2>&1
+systemctl enable paper-maker rewards-scan.timer lip-update.timer lip-maker >/dev/null 2>&1
 systemctl restart paper-maker
-systemctl start rewards-scan.timer
+systemctl start rewards-scan.timer lip-update.timer
 systemctl restart lip-maker || true

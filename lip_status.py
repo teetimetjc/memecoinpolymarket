@@ -1,0 +1,31 @@
+"""Read-only: print the bot's LIP Health tab and the last log lines from the sheet."""
+import json
+import os
+
+import requests
+from google.auth.transport.requests import Request
+from google.oauth2 import service_account
+
+SHEET = "1PjtaTxSW1AKZ4rAUeIoHSfrV8Imh6WV_XM9uErXunQc"
+creds = service_account.Credentials.from_service_account_info(
+    json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]),
+    scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
+creds.refresh(Request())
+H = {"Authorization": f"Bearer {creds.token}"}
+API = f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET}/values/"
+
+
+def get(rng):
+    r = requests.get(API + requests.utils.quote(rng, safe=""), headers=H, timeout=60)
+    r.raise_for_status()
+    return r.json().get("values", [])
+
+
+print("== LIP Control:", get("'LIP Control'!A1:B2"))
+print("== LIP Health")
+for row in get("'LIP Health'!A1:P20"):
+    print(" | ".join(row))
+log = get("'LIP Log'!A:E")
+print(f"== LIP Log (last 40 of {len(log)})")
+for row in log[-40:]:
+    print(" | ".join(row))
