@@ -3,6 +3,9 @@ name: lip_status
 # Manual, read-only: the live bot's health and recent log, from the sheet.
 on:
   workflow_dispatch:
+  push:
+    branches: [claude/wonderful-carson-sjjqcy]
+    paths: [lip_status.py, .github/workflows/lip_status.yml, vm/status_request]
 
 jobs:
   status:
