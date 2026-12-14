@@ -257,6 +257,7 @@ class Bot:
         self.meta = {}
         self.last_program = 0.0
         self.status = {}
+        self.held = {}                                   # market -> $ of our orders resting now
         self.order_value = {}                            # market -> $ of wanted orders not yet resting
         self.committed = {}                              # market -> $ in positions + new-money orders
 
@@ -398,6 +399,7 @@ class Bot:
         held = sum(f(o["remaining_count_fp"], 0) * (f(o["yes_price_dollars"]) if o["book_side"] == "bid"
                    else 1 - f(o["yes_price_dollars"])) for o in orders)
         self.order_value[t] = max(0.0, want_y * p_y + want_n * p_n - held)   # $ of orders not yet resting
+        self.held[t] = held
         self.committed[t] = exposure + (want_y - red_y) * p_y + (want_n - red_n) * p_n
         st.update(state="quoting", want_yes=f"{want_y:.0f} @ {p_y:.2f}", want_no=f"{want_n:.0f} @ {p_n:.2f}")
         self.sync(t, "bid", p_y, want_y, [o for o in orders if o["book_side"] == "bid"])
@@ -447,18 +449,31 @@ class Bot:
         last[dst] = now()
         try:
             have = self.k.shard_cash(dst)
-            short = round(need - have + 0.50, 2)
-            if short <= 0:
+            # Kalshi's per-shard balance may or may not net out resting orders; assume it doesn't
+            # (worst case we move a little extra cash between our own shards, which is harmless)
+            resting = sum(v for x, v in self.held.items() if (self.meta.get(x) or {}).get("shard", 0) == dst)
+            short = round(need + resting - have + 0.50, 2)
+            if short < 0.50:
                 return
             shards = sorted({0} | {(self.meta.get(x) or {}).get("shard", 0) for x in self.a.markets} - {dst})
             for src in shards:
-                avail = self.k.shard_cash(src)
-                amt = round(min(short, avail - 0.01), 2)
-                if amt >= 0.50:
-                    self.k.transfer(src, dst, amt)
-                    self.log(t, "fund", f"moved ${amt:.2f} from shard {src} to shard {dst} (had ${have:.2f}, need ${need:.2f})")
-                    return
-            self.log(t, "fund-short", f"shard {dst} has ${have:.2f}, need ${need:.2f}; no cash to move")
+                moved = None
+                for amt in (short, round(min(short, self.k.shard_cash(src) - 0.01), 2)):
+                    if amt < 0.50:
+                        continue
+                    try:
+                        self.k.transfer(src, dst, amt)
+                        moved = amt
+                        break
+                    except Exception as e:  # not enough there (or refused): try less, then the next shard
+                        self.log(t, "fund-try", f"${amt:.2f} from shard {src}: {repr(e)[:150]}")
+                if moved is None:
+                    continue
+                short = moved
+                self.log(t, "fund", f"moved ${short:.2f} from shard {src} to shard {dst} "
+                                    f"(shard had ${have:.2f}, our resting ${resting:.2f}, need ${need:.2f})")
+                return
+            self.log(t, "fund-short", f"shard {dst} has ${have:.2f}, need ${need:.2f}; no shard could cover ${short:.2f}")
         except Exception as e:
             self.log(t, "fund-error", repr(e)[:250])
 
