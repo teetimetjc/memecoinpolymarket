@@ -245,6 +245,7 @@ class Bot:
         self.meta = {}
         self.last_program = 0.0
         self.status = {}
+        self.committed = {}                              # market -> $ in positions + new-money orders
 
     def log(self, market, event, detail=""):
         key = (market, event, str(detail))
@@ -361,18 +362,27 @@ class Bot:
             st.update(state=f"stopped: {why}")
             return
 
-        # desired orders: N per side, minus what we already hold on that side; capped by dollars
+        # desired orders: N per side, minus what we already hold on that side
         n = self.a.per_market.get(t, self.a.contracts)
         want_y = max(0.0, n - max(pos, 0))
         want_n = max(0.0, n - max(-pos, 0))
+        if pos > 0:      # always offer to pair off a one-sided position (locks in YES+NO = $1)
+            want_n = max(want_n, pos)
+        elif pos < 0:
+            want_y = max(want_y, -pos)
         tick = m["tick"]
         p_y = min(ref_y, round(1 - best_n - tick, 4))   # never at/through the YES ask
         p_n = min(ref_n, round(1 - best_y - tick, 4))   # never at/through the NO ask
-        cap = self.a.max_dollars / len(self.a.markets)     # --max-dollars is the TOTAL across all markets
-        committed = want_y * p_y + want_n * p_n + exposure
-        if committed > cap:
-            scale = max(0.0, (cap - exposure) / max(want_y * p_y + want_n * p_n, 1e-9))
-            want_y, want_n = float(int(want_y * scale)), float(int(want_n * scale))
+        # pairing-off orders need no new money; everything else counts against the TOTAL cap
+        red_y, red_n = min(want_y, max(-pos, 0)), min(want_n, max(pos, 0))
+        new_cost = (want_y - red_y) * p_y + (want_n - red_n) * p_n
+        others = sum(v for x, v in self.committed.items() if x != t)
+        room = self.a.max_dollars - others - exposure
+        if new_cost > room:
+            scale = max(0.0, room) / max(new_cost, 1e-9)
+            want_y = red_y + float(int((want_y - red_y) * scale))
+            want_n = red_n + float(int((want_n - red_n) * scale))
+        self.committed[t] = exposure + (want_y - red_y) * p_y + (want_n - red_n) * p_n
         st.update(state="quoting", want_yes=f"{want_y:.0f} @ {p_y:.2f}", want_no=f"{want_n:.0f} @ {p_n:.2f}")
         self.sync(t, "bid", p_y, want_y, [o for o in orders if o["book_side"] == "bid"])
         self.sync(t, "ask", round(1 - p_n, 4), want_n, [o for o in orders if o["book_side"] == "ask"])
@@ -480,7 +490,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--markets", required=True, help="comma-separated market tickers")
     ap.add_argument("--contracts", type=float, default=35, help="contracts per side")
-    ap.add_argument("--max-dollars", type=float, default=40, help="TOTAL cap on money committed (orders + positions), split evenly across markets")
+    ap.add_argument("--max-dollars", type=float, default=40, help="TOTAL cap on money committed across all markets (positions + orders that add risk); earlier markets in the list get first claim")
     ap.add_argument("--max-unpaired-loss", type=float, default=5, help="$ loss on a one-sided position that stops a market")
     ap.add_argument("--max-day-loss", type=float, default=10, help="$ loss per UTC day, per market AND across all markets together, that stops trading")
     ap.add_argument("--vol-move", type=float, default=0.05)
