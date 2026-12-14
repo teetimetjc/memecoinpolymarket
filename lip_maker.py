@@ -24,7 +24,7 @@ import os
 import signal
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -241,6 +241,56 @@ class Sheet:
         return str(v[0][0]).strip().upper() if v and v[0] else ""
 
 
+# ---------------------------------------------------------------- phone alerts (Pushover)
+
+class Notify:
+    """Pushover alerts. Keys come from PUSHOVER_USER / PUSHOVER_TOKEN (set in /home/bot/lip.env)."""
+    STATE = "notify_state.json"
+
+    def __init__(self):
+        self.user, self.token = os.environ.get("PUSHOVER_USER", ""), os.environ.get("PUSHOVER_TOKEN", "")
+        try:
+            self.state = json.load(open(self.STATE))
+        except Exception:
+            self.state = {}
+
+    def ok(self):
+        return bool(self.user and self.token)
+
+    def once(self, key, title, msg, priority=0, every=None):
+        """Send unless `key` was already sent (or sent less than `every` seconds ago)."""
+        last = self.state.get(key)
+        if last and (every is None or now() - last < every):
+            return
+        if not self.ok():
+            return
+        try:
+            r = requests.post("https://api.pushover.net/1/messages.json", timeout=20,
+                              data={"token": self.token, "user": self.user, "title": title,
+                                    "message": msg, "priority": priority})
+            if r.status_code != 200:
+                print(iso(), "pushover failed", r.status_code, r.text[:150], flush=True)
+                return
+        except requests.RequestException as e:
+            print(iso(), "pushover failed", repr(e)[:150], flush=True)
+            return
+        self.state[key] = now()
+        try:
+            json.dump(self.state, open(self.STATE, "w"))
+        except OSError:
+            pass
+
+
+def location_deadline(first, t):
+    """Kalshi's API location check lasts a week: roll the known expiry forward 7 days at a time."""
+    if not first:
+        return None
+    d = datetime.fromisoformat(first).timestamp()
+    while d < t - 3 * 3600:
+        d += 7 * 86400
+    return d
+
+
 # ---------------------------------------------------------------- the bot
 
 class Bot:
@@ -257,6 +307,7 @@ class Bot:
         self.meta = {}
         self.last_program = 0.0
         self.status = {}
+        self.notify = Notify()
         self.held = {}                                   # market -> $ of our orders resting now
         self.order_value = {}                            # market -> $ of wanted orders not yet resting
         self.committed = {}                              # market -> $ in positions + new-money orders
@@ -268,6 +319,12 @@ class Bot:
             return
         seen[key] = now()
         print(iso(), self.mode, market, event, detail, flush=True)
+        low = str(detail).lower()
+        if self.mode == "LIVE" and "error" in event and any(w in low for w in
+                ("http 401", "http 403", "locat", "verif", "geo", "unauthorized", "forbidden")):
+            self.notify.once("auth-error", "Kalshi bot: action needed",
+                             f"Kalshi is refusing the bot ({event}). Re-verify your location in the Kalshi app. "
+                             f"Detail: {str(detail)[:200]}", priority=1, every=6 * 3600)
         if self.sheet and self.sheet.ok:
             try:
                 self.sheet.append(LOGTAB, [[iso(), self.mode, market, event, str(detail)[:400]]])
@@ -477,6 +534,22 @@ class Bot:
         except Exception as e:
             self.log(t, "fund-error", repr(e)[:250])
 
+    def remind(self):
+        if not self.notify.ok():
+            return
+        self.notify.once("hello", "Kalshi bot", "Phone alerts are on. You'll get a reminder 24h and 2h before "
+                         "your Kalshi location check expires.")
+        d = location_deadline(self.a.location_expires, now())
+        if d is None:
+            return
+        when = datetime.fromtimestamp(d, timezone.utc).astimezone(
+            timezone(timedelta(hours=-6))).strftime("%a %b %d, %I:%M %p CST")
+        for lead, label, pri in ((86400, "in 24 hours", 0), (7200, "in 2 hours", 1), (0, "NOW", 1)):
+            if d - lead <= now() < d + 3 * 3600:
+                self.notify.once(f"loc-{int(d)}-{lead}", "Re-verify Kalshi location",
+                                 f"Your Kalshi API location check expires {label} ({when}). Open the Kalshi app "
+                                 f"and re-verify your location so the bot keeps trading.", priority=pri)
+
     def heartbeat(self, state):
         acct = getattr(self, "account", None)
         rows = [["Updated UTC", iso(), "mode", self.mode, "control", state,
@@ -531,6 +604,8 @@ class Bot:
                         self.cancel_all(t, "ACCOUNT FLOOR HIT: " + open(self.a.floor_file).read().strip())
                     self.log("*", "FLOOR-STOP", "trading disabled until the floor file is deleted: " + self.a.floor_file)
                 state = "FLOOR HIT"
+            if self.a.live:
+                self.remind()
             for t in self.a.markets:
                 try:
                     self.step(t, state == "RUNNING")
@@ -560,6 +635,9 @@ def main():
     ap.add_argument("--account-floor", type=float, default=55,
                     help="if cash + positions falls below this, cancel everything and stop for good")
     ap.add_argument("--floor-file", default="FLOOR_HIT")
+    ap.add_argument("--location-expires", default="",
+                    help="ISO time your Kalshi API location check expires, e.g. 2026-12-20T16:53:00-06:00 "
+                         "(rolls forward weekly)")
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--no-sheet", action="store_true")
     a = ap.parse_args()
