@@ -140,6 +140,18 @@ class Kalshi:
             pv = (b.get("portfolio_value") or 0) / 100
         return cash, pv
 
+    def shard_cash(self, idx):
+        b = self.req("GET", "/portfolio/balance", {"exchange_index": idx, "subaccount": 0}, auth=True)
+        cash = f(b.get("balance_dollars"))
+        return cash if cash is not None else (b.get("balance") or 0) / 100
+
+    def transfer(self, src, dst, dollars):
+        """Move cash between exchange shards (Kalshi runs e.g. baseball on its own shard)."""
+        body = {"source": "event_contract", "destination": "event_contract", "amount": int(round(dollars * 10000)),
+                "source_exchange_shard": src, "destination_exchange_shard": dst,
+                "client_transfer_id": str(uuid.uuid4())}
+        return self.req("POST", "/portfolio/intra_exchange_instance_transfer", body=body, auth=True, tries=1)
+
     def create(self, t, side, price, count, post_only=True, tif="good_till_canceled", reduce_only=False):
         body = {"ticker": t, "side": side, "price": money(price), "count": f"{count:.2f}",
                 "time_in_force": tif, "self_trade_prevention_type": "maker",
@@ -245,6 +257,7 @@ class Bot:
         self.meta = {}
         self.last_program = 0.0
         self.status = {}
+        self.order_value = {}                            # market -> $ of wanted orders not yet resting
         self.committed = {}                              # market -> $ in positions + new-money orders
 
     def log(self, market, event, detail=""):
@@ -267,7 +280,7 @@ class Bot:
                 series = m.get("series_ticker") or t.split("-")[0]
                 prog = self.k.program(t, series)
                 steps = [f(r.get("step")) for r in m.get("price_ranges") or [] if f(r.get("step"))]
-                self.meta[t] = {"status": m.get("status"), "tick": min(steps) if steps else 0.01,
+                self.meta[t] = {"status": m.get("status"), "shard": int(m.get("exchange_index") or 0), "tick": min(steps) if steps else 0.01,
                                 "target": f((prog or {}).get("target_size_fp")),
                                 "reward_day": ((prog or {}).get("period_reward") or 0) / 10000 /
                                 max((datetime.fromisoformat(prog["end_date"].replace("Z", "+00:00")).timestamp() -
@@ -382,6 +395,9 @@ class Bot:
             scale = max(0.0, room) / max(new_cost, 1e-9)
             want_y = red_y + float(int((want_y - red_y) * scale))
             want_n = red_n + float(int((want_n - red_n) * scale))
+        held = sum(f(o["remaining_count_fp"], 0) * (f(o["yes_price_dollars"]) if o["book_side"] == "bid"
+                   else 1 - f(o["yes_price_dollars"])) for o in orders)
+        self.order_value[t] = max(0.0, want_y * p_y + want_n * p_n - held)   # $ of orders not yet resting
         self.committed[t] = exposure + (want_y - red_y) * p_y + (want_n - red_n) * p_n
         st.update(state="quoting", want_yes=f"{want_y:.0f} @ {p_y:.2f}", want_no=f"{want_n:.0f} @ {p_n:.2f}")
         self.sync(t, "bid", p_y, want_y, [o for o in orders if o["book_side"] == "bid"])
@@ -417,6 +433,34 @@ class Bot:
                 self.log(t, "amend", f"{label} {rem:.0f}@{(cur_p if side == 'bid' else 1 - cur_p):.2f} -> {want:.0f}@{show:.2f}")
         except Exception as e:
             self.log(t, "order-error", f"{label}: {repr(e)[:250]}")
+            if "insufficient" in repr(e) and want >= 1:
+                dst = (self.meta.get(t) or {}).get("shard", 0)   # fund every market on this shard at once
+                self.fund(t, sum(v for x, v in self.order_value.items()
+                                 if (self.meta.get(x) or {}).get("shard", 0) == dst))
+
+    def fund(self, t, need):
+        """Top up the market's exchange shard from shard 0 (or the other way) by just enough for `need` dollars."""
+        dst = (self.meta.get(t) or {}).get("shard", 0)
+        last = self.__dict__.setdefault("_funded", {})
+        if now() - last.get(dst, 0) < 60:
+            return
+        last[dst] = now()
+        try:
+            have = self.k.shard_cash(dst)
+            short = round(need - have + 0.50, 2)
+            if short <= 0:
+                return
+            shards = sorted({0} | {(self.meta.get(x) or {}).get("shard", 0) for x in self.a.markets} - {dst})
+            for src in shards:
+                avail = self.k.shard_cash(src)
+                amt = round(min(short, avail - 0.01), 2)
+                if amt >= 0.50:
+                    self.k.transfer(src, dst, amt)
+                    self.log(t, "fund", f"moved ${amt:.2f} from shard {src} to shard {dst} (had ${have:.2f}, need ${need:.2f})")
+                    return
+            self.log(t, "fund-short", f"shard {dst} has ${have:.2f}, need ${need:.2f}; no cash to move")
+        except Exception as e:
+            self.log(t, "fund-error", repr(e)[:250])
 
     def heartbeat(self, state):
         acct = getattr(self, "account", None)
