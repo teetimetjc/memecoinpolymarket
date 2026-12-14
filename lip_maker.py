@@ -338,8 +338,15 @@ class Bot:
         st.update(position=pos, exposure=round(exposure, 2), unrealized=round(unreal, 2), realized=round(realized, 2),
                   day_pnl=round(day_pnl, 2), ref_yes=ref_y, ref_no=ref_n, best_yes=best_y, best_no=best_n,
                   target_met_without_us=int(ok_y and ok_n), reward_day=round(m.get("reward_day", 0), 2))
-        if unreal <= -self.a.max_unpaired_loss or day_pnl <= -self.a.max_day_loss:
-            why = f"loss limit: unrealized {unreal:.2f}, today {day_pnl:.2f}"
+        total_day = day_pnl + sum(float(self.status.get(x, {}).get("day_pnl") or 0)
+                                  for x in self.a.markets if x != t)
+        if total_day <= -self.a.max_day_loss and t not in self.stopped:
+            for x in self.a.markets:     # total daily loss across ALL markets: stop everything for the day
+                if x != t:
+                    self.cancel_all(x, f"total daily loss {total_day:.2f}")
+                    self.stopped[x] = f"total daily loss {total_day:.2f}"
+        if unreal <= -self.a.max_unpaired_loss or day_pnl <= -self.a.max_day_loss or total_day <= -self.a.max_day_loss:
+            why = f"loss limit: unrealized {unreal:.2f}, today {day_pnl:.2f}, all markets today {total_day:.2f}"
             self.cancel_all(t, why)
             if self.a.live and pos != 0:
                 try:  # exit the one-sided position at the current best price (takes liquidity)
@@ -355,15 +362,16 @@ class Bot:
             return
 
         # desired orders: N per side, minus what we already hold on that side; capped by dollars
-        n = self.a.contracts
+        n = self.a.per_market.get(t, self.a.contracts)
         want_y = max(0.0, n - max(pos, 0))
         want_n = max(0.0, n - max(-pos, 0))
         tick = m["tick"]
         p_y = min(ref_y, round(1 - best_n - tick, 4))   # never at/through the YES ask
         p_n = min(ref_n, round(1 - best_y - tick, 4))   # never at/through the NO ask
+        cap = self.a.max_dollars / len(self.a.markets)     # --max-dollars is the TOTAL across all markets
         committed = want_y * p_y + want_n * p_n + exposure
-        if committed > self.a.max_dollars:
-            scale = max(0.0, (self.a.max_dollars - exposure) / max(want_y * p_y + want_n * p_n, 1e-9))
+        if committed > cap:
+            scale = max(0.0, (cap - exposure) / max(want_y * p_y + want_n * p_n, 1e-9))
             want_y, want_n = float(int(want_y * scale)), float(int(want_n * scale))
         st.update(state="quoting", want_yes=f"{want_y:.0f} @ {p_y:.2f}", want_no=f"{want_n:.0f} @ {p_n:.2f}")
         self.sync(t, "bid", p_y, want_y, [o for o in orders if o["book_side"] == "bid"])
@@ -421,7 +429,7 @@ class Bot:
     def run(self):
         stop = {"now": False}
         signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
-        self.log("*", "start", f"markets={self.a.markets} contracts={self.a.contracts} max_dollars={self.a.max_dollars} "
+        self.log("*", "start", f"markets={self.a.markets} contracts={self.a.per_market or self.a.contracts} max_dollars={self.a.max_dollars} "
                                f"max_unpaired_loss={self.a.max_unpaired_loss} max_day_loss={self.a.max_day_loss}")
         t_end = now() + self.a.minutes * 60 if self.a.minutes else None
         last_beat = last_ctrl = 0.0
@@ -472,9 +480,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--markets", required=True, help="comma-separated market tickers")
     ap.add_argument("--contracts", type=float, default=35, help="contracts per side")
-    ap.add_argument("--max-dollars", type=float, default=40, help="cap on money committed (orders + positions)")
+    ap.add_argument("--max-dollars", type=float, default=40, help="TOTAL cap on money committed (orders + positions), split evenly across markets")
     ap.add_argument("--max-unpaired-loss", type=float, default=5, help="$ loss on a one-sided position that stops a market")
-    ap.add_argument("--max-day-loss", type=float, default=10, help="$ loss per market per UTC day that stops it")
+    ap.add_argument("--max-day-loss", type=float, default=10, help="$ loss per UTC day, per market AND across all markets together, that stops trading")
     ap.add_argument("--vol-move", type=float, default=0.05)
     ap.add_argument("--vol-window", type=float, default=5, help="minutes")
     ap.add_argument("--vol-pause", type=float, default=15, help="minutes")
@@ -486,7 +494,14 @@ def main():
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--no-sheet", action="store_true")
     a = ap.parse_args()
-    a.markets = [m.strip() for m in a.markets.split(",") if m.strip()]
+    a.markets, a.per_market = [], {}
+    for item in (m.strip() for m in a.markets.split(",")):
+        if not item:
+            continue
+        t, _, n = item.partition(":")      # TICKER or TICKER:contracts_per_side
+        a.markets.append(t)
+        if n:
+            a.per_market[t] = float(n)
     Bot(a).run()
 
 
