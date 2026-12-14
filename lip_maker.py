@@ -494,8 +494,8 @@ def main():
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--no-sheet", action="store_true")
     a = ap.parse_args()
-    a.markets, a.per_market = [], {}
-    for item in (m.strip() for m in a.markets.split(",")):
+    raw, a.markets, a.per_market = a.markets, [], {}
+    for item in (m.strip() for m in raw.split(",")):
         if not item:
             continue
         t, _, n = item.partition(":")      # TICKER or TICKER:contracts_per_side
