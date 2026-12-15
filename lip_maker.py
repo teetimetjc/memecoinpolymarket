@@ -140,6 +140,11 @@ class Kalshi:
             pv = (b.get("portfolio_value") or 0) / 100
         return cash, pv
 
+    def shard_balances(self):
+        """{exchange_index: available dollars} for every shard."""
+        b = self.req("GET", "/portfolio/balance", auth=True)
+        return {int(x["exchange_index"]): f(x.get("balance"), 0.0) for x in b.get("balance_breakdown") or []}
+
     def shard_cash(self, idx):
         b = self.req("GET", "/portfolio/balance", {"exchange_index": idx, "subaccount": 0}, auth=True)
         cash = f(b.get("balance_dollars"))
@@ -505,32 +510,25 @@ class Bot:
             return
         last[dst] = now()
         try:
-            have = self.k.shard_cash(dst)
-            # Kalshi's per-shard balance may or may not net out resting orders; assume it doesn't
-            # (worst case we move a little extra cash between our own shards, which is harmless)
-            resting = sum(v for x, v in self.held.items() if (self.meta.get(x) or {}).get("shard", 0) == dst)
-            short = round(need + resting - have + 0.50, 2)
+            bal = self.k.shard_balances()        # available cash per shard (resting orders already held back)
+            have = bal.get(dst, 0.0)
+            short = round(need - have + 0.50, 2)
             if short < 0.50:
                 return
-            shards = sorted({0} | {(self.meta.get(x) or {}).get("shard", 0) for x in self.a.markets} - {dst})
-            for src in shards:
-                moved = None
-                for amt in (short, round(min(short, self.k.shard_cash(src) - 0.01), 2)):
-                    if amt < 0.50:
-                        continue
-                    try:
-                        self.k.transfer(src, dst, amt)
-                        moved = amt
-                        break
-                    except Exception as e:  # not enough there (or refused): try less, then the next shard
-                        self.log(t, "fund-try", f"${amt:.2f} from shard {src}: {repr(e)[:150]}")
-                if moved is None:
+            for src, avail in sorted(bal.items(), key=lambda kv: -kv[1]):
+                if src == dst or avail < 0.51:
                     continue
-                short = moved
-                self.log(t, "fund", f"moved ${short:.2f} from shard {src} to shard {dst} "
-                                    f"(shard had ${have:.2f}, our resting ${resting:.2f}, need ${need:.2f})")
-                return
-            self.log(t, "fund-short", f"shard {dst} has ${have:.2f}, need ${need:.2f}; no shard could cover ${short:.2f}")
+                amt = round(min(short, avail - 0.01), 2)
+                try:
+                    self.k.transfer(src, dst, amt)
+                except Exception as e:
+                    self.log(t, "fund-try", f"${amt:.2f} from shard {src}: {repr(e)[:150]}")
+                    continue
+                self.log(t, "fund", f"moved ${amt:.2f} from shard {src} to shard {dst} (shard had ${have:.2f}, need ${need:.2f})")
+                short -= amt
+                if short < 0.50:
+                    return
+            self.log(t, "fund-short", f"shard {dst} has ${have:.2f}, need ${need:.2f}; shards: {bal}")
         except Exception as e:
             self.log(t, "fund-error", repr(e)[:250])
 
