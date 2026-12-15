@@ -534,6 +534,20 @@ class Bot:
         except Exception as e:
             self.log(t, "fund-error", repr(e)[:250])
 
+    def balance_report(self):
+        """Hourly: raw balance per shard into the log, to see where cash actually sits."""
+        if now() - getattr(self, "_last_bal", 0) < 3600:
+            return
+        self._last_bal = now()
+        try:
+            raw = self.k.req("GET", "/portfolio/balance", auth=True)
+            per = {i: self.k.req("GET", "/portfolio/balance", {"exchange_index": i, "subaccount": 0}, auth=True)
+                   for i in sorted({0} | {(self.meta.get(x) or {}).get("shard", 0) for x in self.a.markets})}
+            shards = {x: (self.meta.get(x) or {}).get("shard") for x in self.a.markets}
+            self.log("*", "balances", json.dumps({"all": raw, "per_shard": per, "market_shard": shards})[:390])
+        except Exception as e:
+            self.log("*", "balances-error", repr(e)[:200])
+
     def remind(self):
         if not self.notify.ok():
             return
@@ -606,6 +620,7 @@ class Bot:
                 state = "FLOOR HIT"
             if self.a.live:
                 self.remind()
+                self.balance_report()
             for t in self.a.markets:
                 try:
                     self.step(t, state == "RUNNING")
