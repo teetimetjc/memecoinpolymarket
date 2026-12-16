@@ -27,5 +27,5 @@ for row in get("'LIP Health'!A1:P20"):
     print(" | ".join(row))
 log = get("'LIP Log'!A:E")
 print(f"== LIP Log (last 40 of {len(log)})")
-for row in log[-40:]:
+for row in [r for r in log if len(r) > 3 and r[3] not in ("canceled-all", "balances")][-40:]:
     print(" | ".join(row))
