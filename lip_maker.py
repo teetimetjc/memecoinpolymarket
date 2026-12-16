@@ -374,10 +374,15 @@ class Bot:
             self.cancel_all(t, "control cell is not RUNNING")
             st.update(state="halted by control cell")
             return
+        unwind = False
         if m.get("status") not in ("active", "open") or not m.get("target"):
-            self.cancel_all(t, f"market status {m.get('status')} / no active reward program")
-            st.update(state="no program or market closed")
-            return
+            held = self.k.position(t)[0] if (self.a.live and m.get("status") in ("active", "open")) else 0.0
+            if not held:
+                self.cancel_all(t, f"market status {m.get('status')} / no active reward program")
+                st.update(state="no program or market closed")
+                return
+            unwind = True       # rewards ended but we still hold a position: keep pairing it off + loss limits
+            m = dict(m, target=m.get("target") or 100.0)
         yes, no = self.k.book(t)
         orders = self.k.resting(t) if self.a.live else []
         my_yes = [(f(o["yes_price_dollars"]), f(o["remaining_count_fp"], 0)) for o in orders if o["book_side"] == "bid"]
@@ -439,7 +444,7 @@ class Bot:
             return
 
         # desired orders: N per side, minus what we already hold on that side
-        n = self.a.per_market.get(t, self.a.contracts)
+        n = 0.0 if unwind else self.a.per_market.get(t, self.a.contracts)
         want_y = max(0.0, n - max(pos, 0))
         want_n = max(0.0, n - max(-pos, 0))
         if pos > 0:      # always offer to pair off a one-sided position (locks in YES+NO = $1)
