@@ -76,6 +76,34 @@ def main():
     print("\nmedian24h | in_top200 | " + " | ".join(cols) + " | title")
     for med, r, seen in cands[:30]:
         print(f"{med:.2f} | {seen}/{nscans} | " + " | ".join(str(r[c]) for c in cols), "|", r["title"][:50], r["sub"][:25])
+    loose(rows, hist, nscans)
+
+
+def loose(rows, hist, nscans):
+    """Top markets by 24h median with the reasons each one fails the strict filter."""
+    out = []
+    for r in rows:
+        if r["both_sides_reach_target"] != "1":
+            continue
+        h = hist.get(r["ticker"], [])
+        med = statistics.median(h + [0.0] * max(0, nscans - len(h))) if nscans else f(r["est_usd_per_day_per_100"], 0)
+        why = []
+        if r.get("calm") != "1":
+            why.append(f"not calm (range {r.get('range_7d')}, max hr {r.get('max_hourly_move')})")
+        sp = f(r["spread"])
+        if sp is None or sp > 0.03:
+            why.append(f"spread {r['spread']}")
+        yr, nr = f(r["yes_ref"]), f(r["no_ref"])
+        if not (yr and nr and 0.10 <= yr <= 0.90 and 0.10 <= nr <= 0.90):
+            why.append(f"refs {r['yes_ref']}/{r['no_ref']}")
+        if f(r["days_to_market_close"], 0) <= 30:
+            why.append(f"closes in {r['days_to_market_close']}d")
+        out.append((med, len(h), r, "; ".join(why) or "OK"))
+    out.sort(key=lambda x: -x[0])
+    print("\nLOOSE: top 40 by 24h median (both sides at target), with why each fails")
+    for med, seen, r, why in out[:40]:
+        print(f"{med:.2f} | {seen}/{nscans} | {r['ticker']} | ${r['reward_day_usd']}/d | refs {r['yes_ref']}/{r['no_ref']} | "
+              f"spr {r['spread']} | close {r['days_to_market_close']}d | prog end {r['program_end_utc']} | {why} | {r['title'][:45]} {r['sub'][:20]}")
 
 
 if __name__ == "__main__":
