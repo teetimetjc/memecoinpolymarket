@@ -36,8 +36,8 @@ def main():
             if not cursor:
                 break
     print(f"== programs for {a.ticker}: {len(progs)}")
-    for x in progs:
-        print(json.dumps(x, sort_keys=True))
+    for x in sorted(progs, key=lambda x: x["start_date"]):
+        print(f"  {x['_status']:9} {x['start_date'][:16]} -> {x['end_date'][:16]}  ${(x.get('period_reward') or 0)/10000:,.0f}  paid_out={x.get('paid_out')}")
     act = [x for x in progs if x["_status"] == "active"]
     if not act:
         print("NO ACTIVE PROGRAM")
@@ -48,7 +48,7 @@ def main():
     days = max((en - st).total_seconds() / 86400, 1 / 24)
     usd = (x.get("period_reward") or 0) / 10000
     target, df = f(x.get("target_size_fp")), (x.get("discount_factor_bps") or 10000) / 10000
-    print(f"\nprogram: ${usd:,.2f} over {days:.1f} days = ${usd / days:.2f}/day, target {target}, discount {df}")
+    print(f"program: ${usd:,.2f} over {days:.1f} days = ${usd / days:.2f}/day, target {target}, discount {df}")
 
     m = (get(f"/markets/{a.ticker}") or {}).get("market", {})
     tick = tick_of(m)

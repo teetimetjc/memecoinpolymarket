@@ -17,4 +17,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
-      - run: python lip_check.py KXGTAONLINE-GTA6ONLINE-28 --yes 0.73 --no 0.24 --n 35
+      - run: python lip_check.py KXMLBCBATERMS-27DEC01CAP-YES --no 0.62 --n 15 
+      - run: python lip_check.py KXANT-26DECCUST1M-2925 --yes 0.46 --no 0.53 --n 36 
