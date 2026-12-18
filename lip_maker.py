@@ -195,6 +195,24 @@ def reference(levels, target, mine=()):
     return ref, cum >= target, lv[0][0]
 
 
+def others_score(levels, target, df, tick, mine=()):
+    """Qualifying score of everyone else's bids on one side (Kalshi LIP rules), our own size removed."""
+    from rewards_scan import side_score
+    own = {}
+    for p, q in mine:
+        own[round(p, 4)] = own.get(round(p, 4), 0) + q
+    lv = [(p, q - own.get(round(p, 4), 0)) for p, q in levels]
+    ok, ref, raw, best, ahead = side_score([(p, q) for p, q in lv if q > 0], target, df, tick)
+    return raw
+
+
+def my_share(want, price, ref, others, df, tick):
+    if want < 1 or ref is None:
+        return 0.0
+    mine = want * df ** max(0, round((ref - price) / tick))
+    return mine / (others + mine)
+
+
 # ---------------------------------------------------------------- sheet
 
 class Sheet:
@@ -280,6 +298,9 @@ class Notify:
             print(iso(), "pushover failed", repr(e)[:150], flush=True)
             return
         self.state[key] = now()
+        self.save()
+
+    def save(self):
         try:
             json.dump(self.state, open(self.STATE, "w"))
         except OSError:
@@ -348,7 +369,9 @@ class Bot:
                                 "reward_day": ((prog or {}).get("period_reward") or 0) / 10000 /
                                 max((datetime.fromisoformat(prog["end_date"].replace("Z", "+00:00")).timestamp() -
                                      datetime.fromisoformat(prog["start_date"].replace("Z", "+00:00")).timestamp()) / 86400, 1 / 24) if prog else 0,
-                                "program_end": (prog or {}).get("end_date", "")}
+                                "program_end": (prog or {}).get("end_date", ""),
+                                "program_id": (prog or {}).get("id", ""),
+                                "df": ((prog or {}).get("discount_factor_bps") or 10000) / 10000}
             except Exception as e:
                 self.log(t, "meta-error", repr(e)[:200])
         self.last_program = now()
@@ -454,6 +477,37 @@ class Bot:
         tick = m["tick"]
         p_y = min(ref_y, round(1 - best_n - tick, 4))   # never at/through the YES ask
         p_n = min(ref_n, round(1 - best_y - tick, 4))   # never at/through the NO ask
+        # $1-minimum guard: project this program's payout (accrued so far + current share for the time left).
+        # Below --min-payout: don't quote (only pair off / protect a position we already hold).
+        df_, prog = m.get("df", 1.0), m.get("program_id", "")
+        oth_y = others_score(yes, m["target"], df_, tick, my_yes)
+        oth_n = others_score(no, m["target"], df_, tick, my_no)
+        rate = lambda wy, wn: 0.5 * (my_share(wy, p_y, ref_y, oth_y, df_, tick) +
+                                     my_share(wn, p_n, ref_n, oth_n, df_, tick)) * m.get("reward_day", 0) / 86400
+        acc = self.notify.state.setdefault("accrued", {})
+        key = f"{t}|{prog}"
+        last = self.__dict__.setdefault("_acc_t", {}).get(key)
+        if last and ok_y and ok_n:      # snapshots only pay when the whole book reaches target on both sides
+            acc[key] = acc.get(key, 0.0) + rate(sum(q for _, q in my_yes), sum(q for _, q in my_no)) * (now() - last)
+        self._acc_t[key] = now()
+        left = 0.0
+        if m.get("program_end"):
+            left = max(0.0, datetime.fromisoformat(m["program_end"].replace("Z", "+00:00")).timestamp() - now())
+        projected = acc.get(key, 0.0) + rate(want_y, want_n) * left
+        skipped = self.__dict__.setdefault("_skip", {})
+        need = self.a.min_payout * (1.25 if skipped.get(key) else 1.0)   # hysteresis: no flip-flopping
+        if not unwind and n > 0 and projected < need:
+            skipped[key] = True
+            want_y, want_n = (0.0, max(pos, 0.0)) if pos > 0 else (max(-pos, 0.0), 0.0)
+            lastlog = self.__dict__.setdefault("_skiplog", {})
+            if now() - lastlog.get(key, 0) > 1800:
+                lastlog[key] = now()
+                self.log(t, "skip", f"projected payout ${projected:.2f} < ${need:.2f} this program "
+                                    f"(accrued ${acc.get(key, 0):.2f}, {left / 3600:.0f}h left); not quoting")
+        else:
+            skipped.pop(key, None)
+        st.update(projected=round(projected, 2), accrued=round(acc.get(key, 0.0), 2))
+
         # pairing-off orders need no new money; everything else counts against the TOTAL cap
         red_y, red_n = min(want_y, max(-pos, 0)), min(want_n, max(pos, 0))
         new_cost = (want_y - red_y) * p_y + (want_n - red_n) * p_n
@@ -573,11 +627,12 @@ class Bot:
                  "cash $", round(acct[0], 2) if acct else "", "positions $", round(acct[1], 2) if acct else "",
                  "floor $", self.a.account_floor]]
         keys = ["state", "position", "exposure", "unrealized", "realized", "day_pnl", "want_yes", "want_no",
-                "ref_yes", "ref_no", "best_yes", "best_no", "target_met_without_us", "reward_day"]
+                "ref_yes", "ref_no", "best_yes", "best_no", "target_met_without_us", "reward_day", "accrued", "projected"]
         rows.append(["market"] + keys)
         for t in self.a.markets:
             s = self.status.get(t, {})
             rows.append([t] + [s.get(k, "") for k in keys])
+        self.notify.save()
         print(iso(), "heartbeat", json.dumps(rows[2:]), flush=True)
         if self.sheet and self.sheet.ok:
             try:
@@ -656,6 +711,8 @@ def main():
     ap.add_argument("--location-expires", default="",
                     help="ISO time your Kalshi API location check expires, e.g. 2026-12-20T16:53:00-06:00 "
                          "(rolls forward weekly)")
+    ap.add_argument("--min-payout", type=float, default=2.0,
+                    help="don't quote a market whose projected payout this program is below this ($1 Kalshi minimum + margin)")
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--no-sheet", action="store_true")
     a = ap.parse_args()
