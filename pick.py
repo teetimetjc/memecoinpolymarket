@@ -109,3 +109,4 @@ def loose(rows, hist, nscans):
 if __name__ == "__main__":
     main()
 # rerun 2026-12-16
+# rerun 2026-12-18T1549
