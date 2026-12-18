@@ -498,7 +498,7 @@ class Bot:
         need = self.a.min_payout * (1.25 if skipped.get(key) else 1.0)   # hysteresis: no flip-flopping
         if not unwind and n > 0 and projected < need:
             skipped[key] = True
-            want_y, want_n = (0.0, max(pos, 0.0)) if pos > 0 else (max(-pos, 0.0), 0.0)
+            want_y, want_n = (0.0, abs(pos)) if pos > 0 else (abs(pos), 0.0)
             lastlog = self.__dict__.setdefault("_skiplog", {})
             if now() - lastlog.get(key, 0) > 1800:
                 lastlog[key] = now()
