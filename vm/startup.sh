@@ -42,7 +42,7 @@ Description=Kalshi rewards scan (read-only)
 Type=oneshot
 User=bot
 WorkingDirectory=/home/bot/data
-ExecStart=/home/bot/venv/bin/python -u /home/bot/app/rewards_scan.py --budget 40 --sheet --log-dir /home/bot/scans --out /home/bot/data/rewards_scan.csv
+ExecStart=/home/bot/venv/bin/python -u /home/bot/app/rewards_scan.py --budget 40 --history-top 300 --sheet --log-dir /home/bot/scans --out /home/bot/data/rewards_scan.csv
 UNIT
 cat > /etc/systemd/system/rewards-scan.timer <<'UNIT'
 [Unit]
