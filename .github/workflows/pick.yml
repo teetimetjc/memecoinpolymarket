@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests google-auth
-      - run: python rewards_scan.py --budget 15 --out scan.csv > scan.log; tail -5 scan.log
+      - run: python rewards_scan.py --budget 40 --history-top 400 --out scan.csv > scan.log; tail -5 scan.log
       - env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
         run: python pick.py scan.csv

@@ -77,6 +77,34 @@ def main():
     for med, r, seen in cands[:30]:
         print(f"{med:.2f} | {seen}/{nscans} | " + " | ".join(str(r[c]) for c in cols), "|", r["title"][:50], r["sub"][:25])
     loose(rows, hist, nscans)
+    payout_view(rows)
+
+
+def payout_view(rows):
+    """What a market would pay THIS program week with the scan's --budget, vs Kalshi's $1 floor."""
+    now = datetime.now(timezone.utc)
+    out = []
+    for r in rows:
+        if r["both_sides_reach_target"] != "1" or not r.get("program_end_utc"):
+            continue
+        left = (datetime.strptime(r["program_end_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc) - now).total_seconds() / 86400
+        per_day = f(r["est_usd_per_day"], 0) or 0
+        if left <= 0 or per_day <= 0:
+            continue
+        out.append((per_day * left, left, per_day, r))
+    out.sort(key=lambda x: -x[0])
+    print("\nPAYOUT THIS WEEK (budget from scan), top 30 calm-ish: proj$ | days left | $/day | ...")
+    n = 0
+    for proj, left, per_day, r in out:
+        rng = f(r.get("range_7d"))
+        if rng is None or rng > 0.15 or f(r["spread"], 1) > 0.04 or f(r["days_to_market_close"], 0) < 7:
+            continue
+        print(f"{proj:6.2f} | {left:4.1f}d | {per_day:5.2f} | {r['ticker']} | ${r['reward_day_usd']}/d | refs {r['yes_ref']}/{r['no_ref']} | "
+              f"spr {r['spread']} | rng7d {r.get('range_7d')} | maxhr {r.get('max_hourly_move')} | close {r['days_to_market_close']}d | "
+              f"prog end {r['program_end_utc']} | {r['title'][:45]} {r['sub'][:20]}")
+        n += 1
+        if n >= 30:
+            break
 
 
 def loose(rows, hist, nscans):
