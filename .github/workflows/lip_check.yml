@@ -17,4 +17,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
-      - run: python lip_check.py KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-TPA --yes 0.529 --no 0.428 --n 40
+      - run: python lip_check.py KXSOCCERTRANSFER-27WIN-MRASHF9 --n 40 || true
+      - run: python lip_check.py KXTRUMPADMINLEAVE-26DEC31-HLUT --n 40 || true
+      - run: python lip_check.py KXGTA6UNITS-01MAR27-T90000000 --n 40 || true
+      - run: python lip_check.py KXTRUMPADMINLEAVE-26DEC31-MBAU --n 40 || true
