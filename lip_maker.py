@@ -727,7 +727,8 @@ class Bot:
                 self.notify.state["focus_n"] = cur["n"]
             if pos != 0 or best is None:
                 return
-            if cur and not (best[1]["future"] > keep_value * 1.25 + 1.0):
+            healthy = cur is not None and cur["future"] >= self.a.min_payout
+            if healthy and not (best[1]["future"] > keep_value * 1.5 + 3.0):
                 return
         if best is None or best[1]["future"] < self.a.min_payout * 1.25:
             return
@@ -796,6 +797,13 @@ class Bot:
         signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
         self.log("*", "start", f"markets={self.a.markets} contracts={self.a.per_market or self.a.contracts} max_dollars={self.a.max_dollars} "
                                f"max_unpaired_loss={self.a.max_unpaired_loss} max_day_loss={self.a.max_day_loss}")
+        focus = self.notify.state.get("focus") if self.a.auto else None
+        if focus and focus not in self.a.markets:
+            try:
+                self.add_market(focus, self.notify.state.get("focus_n", 0), self.meta_for(focus))
+                self.log(focus, "auto-resume", f"focus market, {self.notify.state.get('focus_n', 0)} per side")
+            except Exception as e:
+                self.log(focus, "auto-error", repr(e)[:150])
         t_end = now() + self.a.minutes * 60 if self.a.minutes else None
         last_beat = last_ctrl = 0.0
         state = "RUNNING" if not self.a.live else "HALTED"

@@ -39,3 +39,7 @@ try:
         print(" | ".join(r))
 except Exception as e:
     print("== Arb Log: not yet", repr(e)[:80])
+picks = [r for r in log if len(r) > 3 and r[3] in ("auto-pick", "program-ended", "exit", "fund", "order-error")]
+print(f"== picks/exits/errors (last 15)")
+for r in picks[-15:]:
+    print(" | ".join(r)[:300])
