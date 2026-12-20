@@ -7,6 +7,14 @@ cd /home/bot/app
 old=$(sudo -u bot git rev-parse HEAD)
 sudo -u bot git fetch -q origin "$BRANCH"
 new=$(sudo -u bot git rev-parse FETCH_HEAD)
+# First run after a reboot: the VM's boot script is an old copy, so re-apply the current setup once.
+if [ ! -f /run/lip-current ]; then
+    sudo -u bot git reset -q --hard "$new"
+    bash /home/bot/app/vm/startup.sh
+    touch /run/lip-current
+    echo "post-boot setup applied at $new"
+    exit 0
+fi
 [ "$old" = "$new" ] && exit 0
 # Only status pings, GitHub workflows, docs or read-only helper scripts changed: update the files,
 # don't restart anything (a restart briefly pulls every resting order).
@@ -18,3 +26,4 @@ if ! echo "$changed" | grep -qvE '^(vm/status_request|\.github/|pick\.py|lip_che
 fi
 echo "updating $old -> $new"
 bash /home/bot/app/vm/startup.sh
+touch /run/lip-current
