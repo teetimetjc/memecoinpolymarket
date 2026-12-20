@@ -1,4 +1,5 @@
 #!/bin/bash
+# (rev 2026-12-20b: re-run after VM reset)
 # Google Cloud VM startup script. Runs as root on every boot: installs/updates the code and
 # (re)starts the services. Nothing here holds a secret; the Kalshi key lives only in
 # /home/bot/kalshi.key and /home/bot/lip.env, which you create once (vm/SETUP.md).
