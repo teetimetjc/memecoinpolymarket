@@ -54,6 +54,26 @@ OnUnitActiveSec=30min
 WantedBy=timers.target
 UNIT
 
+# 2b. read-only bucket-arbitrage scan every 20 minutes, logs to the sheet's "Arb Log" tab
+cat > /etc/systemd/system/arb-scan.service <<'UNIT'
+[Unit]
+Description=Kalshi bucket arbitrage scan (read-only)
+[Service]
+Type=oneshot
+User=bot
+WorkingDirectory=/home/bot/data
+ExecStart=/home/bot/venv/bin/python -u /home/bot/app/arb_scan.py --sheet
+UNIT
+cat > /etc/systemd/system/arb-scan.timer <<'UNIT'
+[Unit]
+Description=Run the arbitrage scan every 20 minutes
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=20min
+[Install]
+WantedBy=timers.target
+UNIT
+
 # 3. rewards market maker. Runs only once /home/bot/lip.env exists. DRY unless LIP_ARGS has --live.
 cat > /etc/systemd/system/lip-maker.service <<'UNIT'
 [Unit]
@@ -92,7 +112,7 @@ WantedBy=timers.target
 UNIT
 
 systemctl daemon-reload
-systemctl enable paper-maker rewards-scan.timer lip-update.timer lip-maker >/dev/null 2>&1
+systemctl enable paper-maker rewards-scan.timer arb-scan.timer lip-update.timer lip-maker >/dev/null 2>&1
 systemctl restart paper-maker
-systemctl start rewards-scan.timer lip-update.timer
+systemctl start rewards-scan.timer arb-scan.timer lip-update.timer
 systemctl restart lip-maker || true

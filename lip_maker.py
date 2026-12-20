@@ -375,10 +375,22 @@ class Bot:
     def refresh_meta(self):
         for t in self.a.markets:
             try:
-                self.meta[t] = self.meta_for(t)
+                new = self.meta_for(t)
+                old = (self.meta.get(t) or {}).get("program_id")
+                if old and old != new.get("program_id"):
+                    self.program_ended(t, old)
+                self.meta[t] = new
             except Exception as e:
                 self.log(t, "meta-error", repr(e)[:200])
         self.last_program = now()
+
+    def program_ended(self, t, prog):
+        """A reward week ended: record what we estimate Kalshi owes, to compare with the real payout."""
+        est = self.notify.state.get("accrued", {}).get(f"{t}|{prog}", 0.0)
+        verdict = "should pay" if est >= 1 else "under Kalshi's $1 minimum, expect $0"
+        self.log(t, "program-ended", f"program {prog}: our estimate ${est:.2f} ({verdict})")
+        self.notify.once(f"ended-{t}-{prog}", "Kalshi reward week ended",
+                         f"{t}: bot estimates ${est:.2f} earned ({verdict}). Kalshi usually pays within hours.")
 
     def cancel_all(self, t, why):
         if not self.a.live:

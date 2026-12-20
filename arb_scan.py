@@ -162,6 +162,8 @@ def main():
                    "guaranteed": "yes" if (side == "no" or ex) else "check: buckets may not cover every outcome",
                    "days_to_close": round((close - now) / 86400, 1) if close else "",
                    "title": (e.get("title") or "")[:70]}
+            if row["guaranteed"] != "yes":
+                continue        # e.g. a candidate list without "someone else": every leg can lose
             if profit > a.min_profit:
                 hits.append(row)
             elif pay - cost > 0:

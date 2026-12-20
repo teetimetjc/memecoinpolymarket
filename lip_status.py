@@ -29,3 +29,13 @@ log = get("'LIP Log'!A:E")
 print(f"== LIP Log (last 40 of {len(log)})")
 for row in [r for r in log if len(r) > 3 and r[3] not in ("canceled-all", "balances")][-40:]:
     print(" | ".join(row))
+
+try:
+    arb = get("'Arb Log'!A:M")
+    scans = [r for r in arb if len(r) > 1 and r[1] == "scan"]
+    rows = [r for r in arb if len(r) > 1 and r[1].startswith("all-")]
+    print(f"== Arb Log: {len(scans)} scans; last: {scans[-1] if scans else '-'}")
+    for r in rows[-10:]:
+        print(" | ".join(r))
+except Exception as e:
+    print("== Arb Log: not yet", repr(e)[:80])
