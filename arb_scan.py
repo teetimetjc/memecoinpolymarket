@@ -54,20 +54,25 @@ def ts(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() if s else None
 
 
-def events():
-    cursor, out = None, []
+def events(counter):
+    """Yield mutually exclusive events page by page (never holds the whole list: the VM is small)."""
+    cursor = None
     while True:
-        p = {"status": "open", "with_nested_markets": "true", "limit": 200}
+        p = {"status": "open", "with_nested_markets": "true", "limit": 100}
         if cursor:
             p["cursor"] = cursor
         d = get("/events", p)
         if not d:
             break
-        out += d.get("events", [])
         cursor = d.get("cursor")
+        page = d.get("events", [])
+        counter[0] += len(page)
+        for e in page:
+            if e.get("mutually_exclusive"):
+                counter[1] += 1
+                yield e
         if not cursor:
             break
-    return out
 
 
 def exhaustive(ms):
@@ -126,11 +131,9 @@ def main():
     a = ap.parse_args()
     now = time.time()
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M")
-    evs = events()
-    me = [e for e in evs if e.get("mutually_exclusive")]
-    print(f"{stamp} UTC: {len(evs)} open events, {len(me)} mutually exclusive", flush=True)
+    counter = [0, 0]
     hits, near, checked = [], [], 0
-    for e in me:
+    for e in events(counter):
         ms = [m for m in e.get("markets") or [] if m.get("status") == "active"]
         if len(ms) < 2 or len(ms) != len(e.get("markets") or []):
             continue          # a bucket already closed/settled: skip the whole event
@@ -168,6 +171,7 @@ def main():
                 hits.append(row)
             elif pay - cost > 0:
                 near.append(row)
+    print(f"{stamp} UTC: {counter[0]} open events, {counter[1]} mutually exclusive", flush=True)
     print(f"checked {checked} candidate sets on the live book: {len(hits)} profitable after fees, "
           f"{len(near)} profitable only before fees", flush=True)
     cols = ["scanned_utc", "kind", "event", "n", "cost_per_set", "pays_per_set", "fees_total", "sets_available",
@@ -197,7 +201,7 @@ def main():
                           json={"requests": [{"addSheet": {"properties": {"title": TAB}}}]}).raise_for_status()
             first = [cols]
         # every scan leaves one summary line, plus one line per hit and near-miss
-        summary = [stamp, "scan", f"{len(me)} ME events", "", "", "", "", "", "", "", f"{len(hits)} hits / {len(near)} near", "", ""]
+        summary = [stamp, "scan", f"{counter[1]} ME events", "", "", "", "", "", "", "", f"{len(hits)} hits / {len(near)} near", "", ""]
         body = [summary] + [[r[c] for c in cols] for r in hits + near]
         rng = requests.utils.quote(f"'{TAB}'!A1", safe="")
         requests.post(f"{api}/values/{rng}:append", params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},

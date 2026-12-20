@@ -62,6 +62,9 @@ Description=Kalshi bucket arbitrage scan (read-only)
 Type=oneshot
 User=bot
 WorkingDirectory=/home/bot/data
+Nice=19
+MemoryMax=250M
+TimeoutStartSec=15min
 ExecStart=/home/bot/venv/bin/python -u /home/bot/app/arb_scan.py --sheet
 UNIT
 cat > /etc/systemd/system/arb-scan.timer <<'UNIT'
