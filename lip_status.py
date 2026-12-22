@@ -43,3 +43,7 @@ picks = [r for r in log if len(r) > 3 and r[3] in ("auto-pick", "program-ended",
 print(f"== picks/exits/errors (last 15)")
 for r in picks[-15:]:
     print(" | ".join(r)[:300])
+stops = [r for r in log if len(r) > 4 and ("loss limit" in r[4] or "swung" in r[4] or r[3] in ("exit", "exit-error"))]
+print("== loss-limit / volatility events (last 12)")
+for r in stops[-12:]:
+    print(" | ".join(r)[:300])
