@@ -442,9 +442,6 @@ class Bot:
             self.paused_until[t] = now() + self.a.vol_pause * 60
             self.mids[t] = []
             self.cancel_all(t, f"price swung {swing:.3f} in {self.a.vol_window} min; pausing {self.a.vol_pause} min")
-        if now() < self.paused_until[t]:
-            st.update(state=f"volatility pause until {iso(self.paused_until[t])}")
-            return
 
         # inventory and loss checks
         pos, exposure, realized, fees = self.k.position(t) if self.a.live else (0.0, 0.0, 0.0, 0.0)
@@ -480,6 +477,11 @@ class Bot:
                     self.log(t, "exit-error", repr(e)[:200])
             self.stopped[t] = why
             st.update(state=f"stopped: {why}")
+            return
+
+        # volatility pause: no quoting, but the loss checks above still ran (a fast move is exactly when they matter)
+        if now() < self.paused_until[t]:
+            st.update(state=f"volatility pause until {iso(self.paused_until[t])}")
             return
 
         # desired orders: N per side, minus what we already hold on that side
