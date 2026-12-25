@@ -610,7 +610,7 @@ class Bot:
             self.log(t, "fund-error", repr(e)[:250])
 
     # ------------------------------------------------------------ auto-picker (one focus market)
-    def evaluate(self, t, budget):
+    def evaluate(self, t, budget, band=True):
         """Live check of one market: how much would ALL of `budget` in it pay for the rest of this program?"""
         m = self.meta_for(t)
         if m["status"] not in ("active", "open") or not m["target"] or not m["program_end"]:
@@ -627,7 +627,7 @@ class Bot:
         p_y = min(ref_y, round(1 - best_n - tick, 4))
         p_n = min(ref_n, round(1 - best_y - tick, 4))
         lo, hi = self.a.auto_min_price, 1 - self.a.auto_min_price
-        if not (lo <= p_y <= hi and lo <= p_n <= hi):
+        if band and not (lo <= p_y <= hi and lo <= p_n <= hi):
             return None
         n = int(budget // (p_y + p_n))
         if n < 1:
@@ -707,7 +707,7 @@ class Bot:
         report = []
         for t in names:
             try:
-                ev = self.evaluate(t, budget)
+                ev = self.evaluate(t, budget, band=(t != focus))   # the price band only gates JOINING
             except Exception as e:
                 self.log(t, "auto-error", repr(e)[:150])
                 continue
@@ -729,8 +729,9 @@ class Bot:
                 self.notify.state["focus_n"] = cur["n"]
             if pos != 0 or best is None:
                 return
-            healthy = cur is not None and cur["future"] >= self.a.min_payout
-            if healthy and not (best[1]["future"] > keep_value * 1.5 + 3.0):
+            # stay while this week still clears the $1 minimum with margin (what's earned so far counts)
+            healthy = cur is not None and accrued + cur["future"] >= self.a.min_payout
+            if healthy:       # never leave a market mid-week while its week still pays; re-decide when it ends
                 return
         if best is None or best[1]["future"] < self.a.min_payout * 1.25:
             return
