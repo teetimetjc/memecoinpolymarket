@@ -28,7 +28,7 @@ jobs:
           c = service_account.Credentials.from_service_account_info(json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]),
               scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"]); c.refresh(Request())
           api = "https://sheets.googleapis.com/v4/spreadsheets/1PjtaTxSW1AKZ4rAUeIoHSfrV8Imh6WV_XM9uErXunQc/values/"
-          rows = requests.get(api + requests.utils.quote("'Rewards Log'!A:J", safe=""), headers={"Authorization": "Bearer " + c.token}, timeout=300).json().get("values", [])
+          rows = requests.get(api + requests.utils.quote("'Rewards Log'!A:M", safe=""), headers={"Authorization": "Bearer " + c.token}, timeout=300).json().get("values", [])
           hdr, rows = rows[0], rows[1:]
           ix = {k: i for i, k in enumerate(hdr)}
           print("rows", len(rows), "first", rows[0][0] if rows else "-", "last", rows[-1][0] if rows else "-")
@@ -39,7 +39,8 @@ jobs:
           weeks = {"Dec 15-22": (datetime(2026,12,15,5,tzinfo=timezone.utc), datetime(2026,12,22,5,tzinfo=timezone.utc)),
                    "Dec 22-29": (datetime(2026,12,22,5,tzinfo=timezone.utc), datetime(2026,12,29,5,tzinfo=timezone.utc))}
           tot = {w: collections.Counter() for w in weeks}
-          seen = collections.Counter()
+          calm = {w: collections.Counter() for w in weeks}; cnt = {w: collections.Counter() for w in weeks}
+          rng = {w: {} for w in weeks}
           for r in rows:
               try: t = datetime.strptime(r[ix["scanned_utc"]], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
               except: continue
@@ -47,13 +48,25 @@ jobs:
               est_day = f(r[ix["est_usd_per_day_per_100"]]) * 0.40
               for w, (a, b) in weeks.items():
                   if a <= t < b:
-                      tot[w][r[ix["ticker"]]] += est_day * 0.5 / 24
+                      tk = r[ix["ticker"]]
+                      tot[w][tk] += est_day * 0.5 / 24
+                      cnt[w][tk] += 1
+                      if len(r) > ix["calm"] and r[ix["calm"]] in ("1", "True"): calm[w][tk] += 1
+                      if len(r) > ix["range_7d"] and r[ix["range_7d"]] not in ("",): rng[w][tk] = max(rng[w].get(tk, 0), f(r[ix["range_7d"]]))
           ours = ["KXMLBCBATERMS-27DEC01CAP-YES", "KXWHENWTIHIT-90-14DEC261700-01JUL270000", "KXWHENWTIHIT-90-14DEC261700-01JUN270000",
                   "KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-PHX", "KXMLBOPENINGDAY-27-27APR30", "KXGTAONLINE-GTA6ONLINE-28"]
+          def risk(w, t):
+              share = calm[w][t] / max(cnt[w][t], 1)
+              r7 = rng[w].get(t)
+              if share >= 0.8 and (r7 is None or r7 <= 0.15): return "LOW"
+              if r7 is not None and r7 <= 0.30: return "MEDIUM"
+              return "HIGH" if r7 is not None else "UNKNOWN"
           for w in weeks:
-              print(f"\n=== {w}: top 15 by our math ($40, full week so far) ===")
-              for t, v in tot[w].most_common(15):
-                  print(f"{v:7.2f}  {t}")
+              for lvl in ("LOW", "MEDIUM", "HIGH"):
+                  top = [(t, v) for t, v in tot[w].most_common() if risk(w, t) == lvl][:8]
+                  print(f"\n=== {w}: top {lvl}-risk markets by our math ($40, full week) ===")
+                  for t, v in top:
+                      print(f"{v:7.2f}  {t}  (7-day price range {rng[w].get(t, 0):.2f})")
               print("ours:")
               for t in ours:
                   if tot[w][t]: print(f"{tot[w][t]:7.2f}  {t}  (rank {sorted(tot[w].values(), reverse=True).index(tot[w][t]) + 1} of {len(tot[w])})")
