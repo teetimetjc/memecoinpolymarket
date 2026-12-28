@@ -1,12 +1,12 @@
 # Pending change (turn on right after the salary-cap week ends, Dec 29 05:00 UTC)
 
-Dynamic 80% budget, restart-resume fix, weekly review, and park-and-move (move to a better calm market while holding contracts; the old market keeps only an exit order). Salary cap set to :0 in --markets (the focus size comes from the saved state).
+Dynamic 80% budget, restart-resume fix, weekly review, park-and-move, and weather markets excluded from the auto-picker (--auto-exclude). Salary cap set to :0 in --markets (the focus size comes from the saved state).
 
 Apply with: `sed -n "/^```diff$/,/^```$/p" docs/pending_tuesday.md | sed "1d;\$d" | git apply`
 
 ```diff
 diff --git a/lip_maker.py b/lip_maker.py
-index 69b3d60..2f95183 100644
+index 69b3d60..a581606 100644
 --- a/lip_maker.py
 +++ b/lip_maker.py
 @@ -31,7 +31,7 @@ import requests
@@ -27,7 +27,17 @@ index 69b3d60..2f95183 100644
                  if tab not in have:
                      self._api("POST", ":batchUpdate", json={"requests": [{"addSheet": {"properties": {"title": tab}}}]})
                      if tab == CONTROL:
-@@ -666,6 +666,50 @@ class Bot:
+@@ -652,6 +652,9 @@ class Bot:
+             try:
+                 if r["both_sides_reach_target"] != "1" or r.get("range_7d", "") == "" or r.get("max_hourly_move", "") == "":
+                     continue
++                series = r["ticker"].split("-", 1)[0].upper()
++                if any(w and w in series for w in self.a.auto_exclude.upper().split(",")):
++                    continue          # e.g. weather: a single storm forecast can jump the price overnight
+                 ry, rn = float(r["yes_ref"]), float(r["no_ref"])
+                 end = datetime.strptime(r["program_end_utc"], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp()
+                 days = (end - now()) / 86400
+@@ -666,6 +669,50 @@ class Bot:
          out.sort(reverse=True)
          return [t for _, t in out[:self.a.auto_top]]
  
@@ -78,7 +88,7 @@ index 69b3d60..2f95183 100644
      def add_market(self, t, n, meta):
          if t not in self.a.markets:
              self.a.markets.append(t)
-@@ -695,6 +739,19 @@ class Bot:
+@@ -695,6 +742,19 @@ class Bot:
                  self.add_market(focus, self.notify.state.get("focus_n", 0), self.meta_for(focus))
              except Exception as e:
                  self.log(focus, "auto-error", repr(e)[:150])
@@ -98,7 +108,7 @@ index 69b3d60..2f95183 100644
          pos = 0.0
          if focus and self.a.live:
              pos = self.k.position(focus)[0]
-@@ -714,6 +771,7 @@ class Bot:
+@@ -714,6 +774,7 @@ class Bot:
              if ev is None:
                  continue
              report.append(f"{t} ${ev['future']:.2f} ({ev['share']:.1%}, {ev['n']}/side)")
@@ -106,7 +116,7 @@ index 69b3d60..2f95183 100644
              if t == focus:
                  cur = ev
              elif best is None or ev["future"] > best[1]["future"]:
-@@ -727,7 +785,7 @@ class Bot:
+@@ -727,7 +788,7 @@ class Bot:
              if cur:     # resize to the money available now
                  self.a.per_market[focus] = float(cur["n"])
                  self.notify.state["focus_n"] = cur["n"]
@@ -115,7 +125,7 @@ index 69b3d60..2f95183 100644
                  return
              # stay while this week still clears the $1 minimum with margin (what's earned so far counts)
              healthy = cur is not None and accrued + cur["future"] >= self.a.min_payout
-@@ -736,7 +794,15 @@ class Bot:
+@@ -736,7 +797,15 @@ class Bot:
          if best is None or best[1]["future"] < self.a.min_payout * 1.25:
              return
          t, ev = best
@@ -132,7 +142,7 @@ index 69b3d60..2f95183 100644
              self.drop_market(focus)
          self.add_market(t, ev["n"], ev["meta"])
          self.notify.state.update(focus=t, focus_n=ev["n"])
-@@ -746,6 +812,19 @@ class Bot:
+@@ -746,6 +815,19 @@ class Bot:
          self.log(t, "auto-pick", msg + (f" (left {focus})" if focus else ""))
          self.notify.once(f"pick-{t}-{int(now())}", "Kalshi bot picked a market", msg)
  
@@ -152,7 +162,7 @@ index 69b3d60..2f95183 100644
      def balance_report(self):
          """Hourly: raw balance per shard into the log, to see where cash actually sits."""
          if now() - getattr(self, "_last_bal", 0) < 3600:
-@@ -801,12 +880,26 @@ class Bot:
+@@ -801,12 +883,26 @@ class Bot:
          self.log("*", "start", f"markets={self.a.markets} contracts={self.a.per_market or self.a.contracts} max_dollars={self.a.max_dollars} "
                                 f"max_unpaired_loss={self.a.max_unpaired_loss} max_day_loss={self.a.max_day_loss}")
          focus = self.notify.state.get("focus") if self.a.auto else None
@@ -180,7 +190,7 @@ index 69b3d60..2f95183 100644
          t_end = now() + self.a.minutes * 60 if self.a.minutes else None
          last_beat = last_ctrl = 0.0
          state = "RUNNING" if not self.a.live else "HALTED"
-@@ -827,6 +920,7 @@ class Bot:
+@@ -827,6 +923,7 @@ class Bot:
                  try:
                      cash, pv = self.k.account_value()
                      self.account = (cash, pv)
@@ -188,7 +198,7 @@ index 69b3d60..2f95183 100644
                      if cash + pv < self.a.account_floor:
                          open(self.a.floor_file, "w").write(f"{iso()} account ${cash + pv:.2f} < floor ${self.a.account_floor:.2f}\n")
                  except Exception as e:
-@@ -841,6 +935,9 @@ class Bot:
+@@ -841,6 +938,9 @@ class Bot:
              if self.a.live:
                  self.remind()
                  self.balance_report()
@@ -198,7 +208,7 @@ index 69b3d60..2f95183 100644
              try:
                  self.auto_pick(state)
              except Exception as e:
-@@ -879,6 +976,8 @@ def main():
+@@ -879,6 +979,8 @@ def main():
                           "(rolls forward weekly)")
      ap.add_argument("--min-payout", type=float, default=2.0,
                      help="don't quote a market whose projected payout this program is below this ($1 Kalshi minimum + margin)")
@@ -207,6 +217,15 @@ index 69b3d60..2f95183 100644
      ap.add_argument("--auto", action="store_true", help="auto-pick ONE focus market with all spare money")
      ap.add_argument("--auto-scan", default="/home/bot/data/rewards_scan.csv", help="rewards_scan.py output to pick from")
      ap.add_argument("--auto-every", type=float, default=30, help="minutes between picks")
+@@ -886,6 +988,8 @@ def main():
+     ap.add_argument("--auto-min-price", type=float, default=0.20, help="both sides priced between this and 1 minus this")
+     ap.add_argument("--auto-min-days", type=float, default=30, help="market must close at least this many days out")
+     ap.add_argument("--auto-max-range", type=float, default=0.15, help="max 7-day price range")
++    ap.add_argument("--auto-exclude", default="PRECIP,RAIN,SNOW,TEMP,HIGH,LOWT,HURR,TORNADO,WIND,HEAT",
++                    help="comma list: skip markets whose series contains any of these (default: weather)")
+     ap.add_argument("--live", action="store_true")
+     ap.add_argument("--no-sheet", action="store_true")
+     a = ap.parse_args()
 diff --git a/vm/lip_settings.env b/vm/lip_settings.env
 index 31b75af..4a8a226 100644
 --- a/vm/lip_settings.env
