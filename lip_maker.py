@@ -514,6 +514,8 @@ class Bot:
         projected = acc.get(key, 0.0) + rate(want_y, want_n) * left
         skipped = self.__dict__.setdefault("_skip", {})
         need = self.a.min_payout * (1.25 if skipped.get(key) else 1.0)   # hysteresis: no flip-flopping
+        if self.a.auto and t == self.notify.state.get("focus"):
+            need = self.a.stay_min      # already in it: keep quoting while the week still clears Kalshi's $1 minimum
         if not unwind and n > 0 and projected < need:
             skipped[key] = True
             want_y, want_n = (0.0, abs(pos)) if pos > 0 else (abs(pos), 0.0)
@@ -791,9 +793,16 @@ class Bot:
             if best is None:
                 return
             # stay while this week still clears the $1 minimum with margin (what's earned so far counts)
-            healthy = cur is not None and accrued + cur["future"] >= self.a.min_payout
+            healthy = cur is not None and accrued + cur["future"] >= self.a.stay_min
             if healthy:       # never leave a market mid-week while its week still pays; re-decide when it ends
+                self._weak = 0
                 return
+            # competitors' orders come and go, so one weak reading isn't enough: need 2 in a row (~1 hour)
+            self._weak = getattr(self, "_weak", 0) + 1
+            if self._weak < 2:
+                self.log(focus, "auto-hold", f"projected ${accrued + (cur['future'] if cur else 0):.2f} < ${self.a.stay_min:.2f}; re-checking before leaving")
+                return
+            self._weak = 0
         if best is None or best[1]["future"] < self.a.min_payout * 1.25:
             return
         t, ev = best
@@ -988,6 +997,8 @@ def main():
     ap.add_argument("--auto-min-price", type=float, default=0.20, help="both sides priced between this and 1 minus this")
     ap.add_argument("--auto-min-days", type=float, default=30, help="market must close at least this many days out")
     ap.add_argument("--auto-max-range", type=float, default=0.15, help="max 7-day price range")
+    ap.add_argument("--stay-min", type=float, default=1.0,
+                    help="keep the focus market while accrued + projected this week >= this (Kalshi pays from $1)")
     ap.add_argument("--auto-exclude", default="PRECIP,RAIN,SNOW,TEMP,HIGH,LOWT,HURR,TORNADO,WIND,HEAT",
                     help="comma list: skip markets whose series contains any of these (default: weather)")
     ap.add_argument("--live", action="store_true")
